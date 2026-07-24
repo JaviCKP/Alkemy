@@ -477,6 +477,10 @@ class TableAssigner:
                 )
             )
 
+        # Bolt optimization: Extract layout min/max to flat lists before the loop
+        # to avoid tuple unpacking in the heavily-called allocation_candidates function
+        layout_min = [item[2] for item in layout]
+        layout_max = [item[3] for item in layout]
         future_possible = [[0] * len(layout) for _ in range(len(signatures) + 1)]
         for signature_index in range(len(signatures) - 1, -1, -1):
             future_possible[signature_index] = future_possible[signature_index + 1].copy()
@@ -508,7 +512,10 @@ class TableAssigner:
             for offsets in increments:
                 capacity = row_count
                 for offset in offsets:
-                    capacity = min(capacity, layout[offset][3] - base_counts[offset])
+                    # Bolt optimization: Inline min() for a faster tight loop
+                    allowed = layout_max[offset] - base_counts[offset]
+                    if allowed < capacity:
+                        capacity = allowed
                     self.work.global_solver_work += 1
                 option_caps.append(max(0, capacity))
 
@@ -537,11 +544,11 @@ class TableAssigner:
                     return False
                 for offset in changed_offsets:
                     self.work.global_solver_work += 1
-                    _, _, minimum, maximum = layout[offset]
                     count = counts[offset]
                     if (
-                        count > maximum
-                        or count + suffix_resources[offset] + future_capacity[offset] < minimum
+                        count > layout_max[offset]
+                        or count + suffix_resources[offset] + future_capacity[offset]
+                        < layout_min[offset]
                     ):
                         return False
                 return True
@@ -571,21 +578,24 @@ class TableAssigner:
                 if next_values[option_index] is None:
                     capacity = option_caps[option_index]
                     high = remaining_rows
+                    low = remaining_rows - suffix_rows[option_index + 1]
+                    if low < 0:
+                        low = 0
                     for offset in increments[option_index]:
-                        high = min(high, layout[offset][3] - counts[offset])
-                    later_resources = {
-                        offset: suffix_resources[offset] - capacity
-                        for offset in increments[option_index]
-                    }
-                    low = max(0, remaining_rows - suffix_rows[option_index + 1])
-                    for offset in increments[option_index]:
-                        low = max(
-                            low,
-                            layout[offset][2]
+                        # Bolt optimization: Inline min/max to avoid builtin overhead in hot path
+                        max_allowed = layout_max[offset] - counts[offset]
+                        if max_allowed < high:
+                            high = max_allowed
+
+                        req = (
+                            layout_min[offset]
                             - counts[offset]
-                            - later_resources[offset]
-                            - future_capacity[offset],
+                            - (suffix_resources[offset] - capacity)
+                            - future_capacity[offset]
                         )
+                        if req > low:
+                            low = req
+
                     lower_bounds[option_index] = low
                     next_values[option_index] = high
 
@@ -640,7 +650,7 @@ class TableAssigner:
                 self.work.global_solver_work += amount * len(offsets)
                 for offset in offsets:
                     updated[offset] += amount
-                    if updated[offset] > layout[offset][3]:
+                    if updated[offset] > layout_max[offset]:
                         return None
             return tuple(updated)
 
