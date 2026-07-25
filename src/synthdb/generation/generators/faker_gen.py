@@ -9,6 +9,7 @@ la aporta la envoltura de T2.2.
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from faker import Faker
@@ -32,13 +33,34 @@ class FakerParams(GeneratorParams):
     )
 
 
+class _FakerLocal(threading.local):
+    faker_cache: dict[str | tuple[str, ...], Faker]
+
+
+_THREAD_LOCAL = _FakerLocal()
+
+
+def _get_faker(locale: str | list[str]) -> Faker:
+    """Obtiene o crea una instancia de Faker por thread y locale."""
+    if not hasattr(_THREAD_LOCAL, "faker_cache"):
+        _THREAD_LOCAL.faker_cache = {}
+
+    # Maneja listas/tuplas de locales si se llegaran a pasar
+    cache_key = tuple(locale) if isinstance(locale, list) else locale
+
+    if cache_key not in _THREAD_LOCAL.faker_cache:
+        _THREAD_LOCAL.faker_cache[cache_key] = Faker(locale)
+    return _THREAD_LOCAL.faker_cache[cache_key]
+
+
 class FakerGenerator:
     """Envuelve un proveedor de Faker sembrado determinísticamente por fila (T2.3)."""
 
     def __init__(self, params: FakerParams) -> None:
         self._provider = params.provider
         self._kwargs = params.kwargs
-        self._faker = Faker(params.locale)
+        self._faker = _get_faker(params.locale)
+
         if not hasattr(self._faker, params.provider):
             raise ValueError(
                 f"faker: el proveedor '{params.provider}' no existe para el locale "
