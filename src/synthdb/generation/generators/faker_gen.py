@@ -33,10 +33,14 @@ class FakerParams(GeneratorParams):
     )
 
 
-_THREAD_LOCAL = threading.local()
+class _FakerLocal(threading.local):
+    faker_cache: dict[str | tuple[str, ...], Faker]
 
 
-def _get_faker(locale: str) -> Faker:
+_THREAD_LOCAL = _FakerLocal()
+
+
+def _get_faker(locale: str | list[str]) -> Faker:
     """Obtiene o crea una instancia de Faker por thread y locale."""
     if not hasattr(_THREAD_LOCAL, "faker_cache"):
         _THREAD_LOCAL.faker_cache = {}
