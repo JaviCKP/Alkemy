@@ -21,6 +21,10 @@ _DEFAULT_LOCALE = "es_ES"
 exista, pasará el locale del usuario vía `params`; por ahora el defecto vive aquí.
 """
 
+# Bolt: Cache Faker instances by locale to avoid expensive instantiation
+# (~2ms per init) every time a generator is resolved.
+_faker_cache: dict[str, Faker] = {}
+
 
 class FakerParams(GeneratorParams):
     """Parámetros de `faker`: proveedor, locale y kwargs del proveedor."""
@@ -38,7 +42,12 @@ class FakerGenerator:
     def __init__(self, params: FakerParams) -> None:
         self._provider = params.provider
         self._kwargs = params.kwargs
-        self._faker = Faker(params.locale)
+
+        # Bolt: Reuse Faker instance from cache to improve compilation speed
+        if params.locale not in _faker_cache:
+            _faker_cache[params.locale] = Faker(params.locale)
+        self._faker = _faker_cache[params.locale]
+
         if not hasattr(self._faker, params.provider):
             raise ValueError(
                 f"faker: el proveedor '{params.provider}' no existe para el locale "
