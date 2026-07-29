@@ -1161,20 +1161,38 @@ def _fill_missing_foreign_keys(
         if columns and not set(columns).intersection(fk.columns):
             continue
         parent_rows = dataset.tables[_CURRENT_TABLE_INDEX[fk.ref_table].name]
+
+        # O(N) dict cache matching index pattern to list of parents.
+        # This replaces an O(N*M) nested loop search for parent candidates.
+        indexes: dict[tuple[int, ...], dict[tuple[Any, ...], list[dict[str, Any]]]] = {}
+
         for position, row in enumerate(dataset.tables[table_name]):
             relevant_columns = columns or tuple(fk.columns)
             if all(row.get(column) is not None for column in relevant_columns):
                 continue
-            candidates = [
-                parent
-                for parent in parent_rows
-                if all(
-                    local in columns
-                    or (not columns and row.get(local) is None)
-                    or row.get(local) == parent.get(ref)
-                    for local, ref in zip(fk.columns, fk.ref_columns, strict=True)
-                )
-            ]
+
+            fixed_indices_list: list[int] = []
+            fixed_values_list: list[Any] = []
+            for i, (local, _) in enumerate(zip(fk.columns, fk.ref_columns, strict=True)):
+                is_wildcard = local in columns or (not columns and row.get(local) is None)
+                if not is_wildcard:
+                    fixed_indices_list.append(i)
+                    fixed_values_list.append(row.get(local))
+
+            fixed_indices = tuple(fixed_indices_list)
+            fixed_values = tuple(fixed_values_list)
+
+            if fixed_indices not in indexes:
+                idx: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+                for parent in parent_rows:
+                    key = tuple(parent.get(fk.ref_columns[i]) for i in fixed_indices)
+                    if key not in idx:
+                        idx[key] = []
+                    idx[key].append(parent)
+                indexes[fixed_indices] = idx
+
+            candidates = indexes[fixed_indices].get(fixed_values, [])
+
             if not candidates:
                 nullable_columns = set(_nullable_fk_columns(fk))
                 requested_columns = set(columns) if columns else nullable_columns
