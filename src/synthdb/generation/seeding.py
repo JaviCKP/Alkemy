@@ -21,6 +21,7 @@ cambiar el tamaño de lote cambiaría qué valores caen en qué fila.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import random
 import struct
@@ -47,10 +48,12 @@ def _int_to_bytes(n: int) -> bytes:
     es inyectiva (enteros distintos ⇒ secuencias distintas), condición para que
     el framing con prefijo de longitud sea libre de colisiones.
     """
-    sign = b"\x01" if n < 0 else b"\x00"
-    magnitude = abs(n)
+    if n >= 0:
+        length = max(1, (n.bit_length() + 7) // 8)
+        return b"\x00" + n.to_bytes(length, "big")
+    magnitude = -n
     length = max(1, (magnitude.bit_length() + 7) // 8)
-    return sign + magnitude.to_bytes(length, "big")
+    return b"\x01" + magnitude.to_bytes(length, "big")
 
 
 def _frame(*parts: bytes) -> bytes:
@@ -88,6 +91,18 @@ def seed_for_table(seed_global: int, table: str) -> int:
     return int.from_bytes(digest, "big")
 
 
+@functools.lru_cache(maxsize=32)
+def _cached_table_prefix(table_seed: int) -> bytes:
+    """Calcula la primera parte del framing de semilla de tabla para reutilizarla.
+
+    Esta optimización es crítica porque `rng_for_row` se llama cientos de miles de veces
+    y el `table_seed` es constante por tabla. Evita codificar repetidamente el mismo
+    entero y procesar su prefijo de longitud.
+    """
+    part = _int_to_bytes(table_seed)
+    return struct.pack(">Q", len(part)) + part
+
+
 def rng_for_row(table_seed: int, row_index: int) -> random.Random:
     """Construye el `random.Random` determinista de una fila concreta.
 
@@ -104,6 +119,9 @@ def rng_for_row(table_seed: int, row_index: int) -> random.Random:
     Returns:
         Un `random.Random` recién sembrado, exclusivo de esa fila.
     """
-    message = _frame(_int_to_bytes(table_seed), _int_to_bytes(row_index))
+    # Optimizamos enlazando manualmente el frame para `row_index` junto con el prefijo precalculado.
+    # Evita la sobrecarga del bucle `bytearray` de `_frame` y la codificación de `table_seed`.
+    row_bytes = _int_to_bytes(row_index)
+    message = _cached_table_prefix(table_seed) + struct.pack(">Q", len(row_bytes)) + row_bytes
     digest = hashlib.blake2b(message, digest_size=_ROW_SEED_BYTES, person=_ROW_PERSON).digest()
     return random.Random(int.from_bytes(digest, "big"))
