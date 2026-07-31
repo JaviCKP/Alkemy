@@ -32,13 +32,20 @@ class FakerParams(GeneratorParams):
     )
 
 
+_FAKER_INSTANCES: dict[str, Faker] = {}
+
+
 class FakerGenerator:
     """Envuelve un proveedor de Faker sembrado determinísticamente por fila (T2.3)."""
 
     def __init__(self, params: FakerParams) -> None:
         self._provider = params.provider
         self._kwargs = params.kwargs
-        self._faker = Faker(params.locale)
+
+        if params.locale not in _FAKER_INSTANCES:
+            _FAKER_INSTANCES[params.locale] = Faker(params.locale)
+        self._faker = _FAKER_INSTANCES[params.locale]
+
         if not hasattr(self._faker, params.provider):
             raise ValueError(
                 f"faker: el proveedor '{params.provider}' no existe para el locale "
