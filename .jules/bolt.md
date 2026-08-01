@@ -1,0 +1,3 @@
+## 2026-08-01 - Missing fast-path capacity check causing O(n!) DP searches
+**Learning:** In constraint solvers and dynamic programming solutions mapping rows to groups with constraints (e.g., `quota` or `unique_subset`), an exhaustive DP search over valid permutations can easily hit an exponential blowup when constraints are globally infeasible (e.g. needing 20 unique assignments but only having 19 available capacities). In `synthdb`'s `_table_assignment.py`, the solver searched the entire allocation space before determining it was impossible.
+**Action:** Always pre-flight complex combinatorial solvers with simple aggregate bounds checks. Verify `sum(required) <= sum(maximum_capacity)` before falling back to full dynamic programming. O(1) checks before O(N!) work.
