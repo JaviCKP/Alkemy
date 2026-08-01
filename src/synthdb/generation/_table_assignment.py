@@ -460,6 +460,13 @@ class TableAssigner:
         ]
         self.work.global_solver_work += sum(len(options) for _, options, _ in signatures)
         self.work.global_solver_states += len(signatures)
+
+        for state in limited_states:
+            req = sum(len(rows) for active_keys, _, rows in signatures if state.key in active_keys)
+            state_min = sum(minimum for s, _, minimum, _ in layout if s is state)
+            state_max = sum(maximum for s, _, _, maximum in layout if s is state)
+            if req < state_min or req > state_max:
+                raise self._global_component_error(component, constrained)
         signature_options: list[list[tuple[Any, ...]]] = []
         signature_increments: list[tuple[tuple[int, ...], ...]] = []
         for active_keys, options, _ in signatures:
@@ -477,7 +484,11 @@ class TableAssigner:
                 )
             )
 
-        future_possible = [[0] * len(layout) for _ in range(len(signatures) + 1)]
+        layout_mins = [minimum for _, _, minimum, _ in layout]
+        layout_maxs = [maximum for _, _, _, maximum in layout]
+        layout_len = len(layout)
+
+        future_possible = [[0] * layout_len for _ in range(len(signatures) + 1)]
         for signature_index in range(len(signatures) - 1, -1, -1):
             future_possible[signature_index] = future_possible[signature_index + 1].copy()
             row_count = len(signatures[signature_index][2])
@@ -485,6 +496,11 @@ class TableAssigner:
                 for offset in offsets:
                     future_possible[signature_index][offset] += row_count
                     self.work.global_solver_work += 1
+
+        future_reqs = [
+            [layout_mins[offset] - future_possible[d][offset] for offset in range(layout_len)]
+            for d in range(len(signatures) + 1)
+        ]
 
         def allocation_candidates(
             row_count: int,
@@ -508,7 +524,7 @@ class TableAssigner:
             for offsets in increments:
                 capacity = row_count
                 for offset in offsets:
-                    capacity = min(capacity, layout[offset][3] - base_counts[offset])
+                    capacity = min(capacity, layout_maxs[offset] - base_counts[offset])
                     self.work.global_solver_work += 1
                 option_caps.append(max(0, capacity))
 
@@ -537,11 +553,11 @@ class TableAssigner:
                     return False
                 for offset in changed_offsets:
                     self.work.global_solver_work += 1
-                    _, _, minimum, maximum = layout[offset]
                     count = counts[offset]
                     if (
-                        count > maximum
-                        or count + suffix_resources[offset] + future_capacity[offset] < minimum
+                        count > layout_maxs[offset]
+                        or count + suffix_resources[offset] + future_capacity[offset]
+                        < layout_mins[offset]
                     ):
                         return False
                 return True
@@ -581,7 +597,7 @@ class TableAssigner:
                     for offset in increments[option_index]:
                         low = max(
                             low,
-                            layout[offset][2]
+                            layout_mins[offset]
                             - counts[offset]
                             - later_resources[offset]
                             - future_capacity[offset],
@@ -640,7 +656,7 @@ class TableAssigner:
                 self.work.global_solver_work += amount * len(offsets)
                 for offset in offsets:
                     updated[offset] += amount
-                    if updated[offset] > layout[offset][3]:
+                    if updated[offset] > layout_maxs[offset]:
                         return None
             return tuple(updated)
 
@@ -683,10 +699,8 @@ class TableAssigner:
             updated = apply_allocation(base_counts, increments, allocation)
             if updated is None:
                 continue
-            if any(
-                updated[offset] + future_possible[depth + 1][offset] < minimum
-                for offset, (_, _, minimum, _) in enumerate(layout)
-            ):
+            reqs = future_reqs[depth + 1]
+            if any(updated[offset] < reqs[offset] for offset in range(layout_len)):
                 continue
             chosen[depth] = allocation
             prefix_counts[depth + 1] = updated
