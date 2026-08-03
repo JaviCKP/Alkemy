@@ -38,7 +38,8 @@ def validate_batch(
     table = next(table for table in spec.tables if table.name == table_plan.table)
     compiled = dataset._compiled.get(table.name)
     unique_sets = dataset._validation_unique.setdefault(table.name, {})
-    self_parent_values = _self_referenced_values(table, rows, dataset, spec)
+    by_name = index_tables(spec)
+    self_parent_values = _self_referenced_values(table, rows, dataset, by_name)
     ok: list[dict[str, Any]] = []
     bad: list[ValidationIssue] = []
 
@@ -82,7 +83,7 @@ def validate_batch(
                         issues.append(((column_name,), reason))
 
         issues.extend(_unique_errors(row, table, unique_sets))
-        issues.extend(_foreign_key_errors(row, table, spec, dataset, self_parent_values))
+        issues.extend(_foreign_key_errors(row, table, dataset, self_parent_values, by_name))
 
         if compiled is not None:
             parents = dataset._parents.get(table.name, {}).get(id(row), {})
@@ -275,9 +276,9 @@ def _hashable(value: Any) -> Any:
 def _foreign_key_errors(
     row: dict[str, Any],
     table: TableSpec,
-    spec: SchemaSpec,
     dataset: Dataset,
     self_parent_values: dict[tuple[str, ...], set[tuple[Any, ...]]],
+    by_name: dict[str, TableSpec],
 ) -> list[tuple[tuple[str, ...], str]]:
     """Comprueba cada FK contra los valores REALES de `fk.ref_columns` del padre.
 
@@ -287,7 +288,6 @@ def _foreign_key_errors(
     referencie una UNIQUE distinta, o una PK compuesta listada en otro orden.
     """
     errors: list[tuple[tuple[str, ...], str]] = []
-    by_name = index_tables(spec)
     for fk in table.foreign_keys:
         values = tuple(row.get(column) for column in fk.columns)
         nulls = sum(value is None for value in values)
@@ -317,7 +317,7 @@ def _foreign_key_errors(
 
 
 def _self_referenced_values(
-    table: TableSpec, rows: list[dict[str, Any]], dataset: Dataset, spec: SchemaSpec
+    table: TableSpec, rows: list[dict[str, Any]], dataset: Dataset, by_name: dict[str, TableSpec]
 ) -> dict[tuple[str, ...], set[tuple[Any, ...]]]:
     """Valores de cada `ref_columns` autorreferenciado vistos hasta ahora en `table`.
 
@@ -328,7 +328,6 @@ def _self_referenced_values(
     en `dataset.tables[table.name]`.
     """
     result: dict[tuple[str, ...], set[tuple[Any, ...]]] = {}
-    by_name = index_tables(spec)
     for fk in table.foreign_keys:
         parent = by_name.get(fk.ref_table)
         if parent is None or parent.name != table.name:
