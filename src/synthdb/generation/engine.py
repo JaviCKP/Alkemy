@@ -773,7 +773,10 @@ def _generate_row(
             refs=config.refs,
             resolve_parent=mapping_resolver(parents),
         )
-        states[column_name] = rng.getstate()
+        # Performance: getstate() copies a large tuple; only do it if we might need to
+        # backtrack for rule validation (H3).
+        if compiled.rules:
+            states[column_name] = rng.getstate()
         value = _generate_value(item, ctx)
         row[column_name] = value
     _ensure_compound_unique(compiled, row, parents, states, rng, config)
@@ -929,7 +932,9 @@ def _ensure_compound_unique(
             resolve_parent=mapping_resolver(parents),
         )
         for _ in range(50):
-            states[candidate_name] = rng.getstate()
+            # Performance: only capture random state if needed for rules
+            if compiled.rules:
+                states[candidate_name] = rng.getstate()
             row[candidate_name] = _generate_value(item, ctx)
             values = tuple(_marker(row.get(column)) for column in group)
             if values not in seen:
