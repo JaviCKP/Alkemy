@@ -486,6 +486,9 @@ class TableAssigner:
                     future_possible[signature_index][offset] += row_count
                     self.work.global_solver_work += 1
 
+        layout_min = [lay[2] for lay in layout]
+        layout_max = [lay[3] for lay in layout]
+
         def allocation_candidates(
             row_count: int,
             increments: tuple[tuple[int, ...], ...],
@@ -508,7 +511,7 @@ class TableAssigner:
             for offsets in increments:
                 capacity = row_count
                 for offset in offsets:
-                    capacity = min(capacity, layout[offset][3] - base_counts[offset])
+                    capacity = min(capacity, layout_max[offset] - base_counts[offset])
                     self.work.global_solver_work += 1
                 option_caps.append(max(0, capacity))
 
@@ -537,11 +540,10 @@ class TableAssigner:
                     return False
                 for offset in changed_offsets:
                     self.work.global_solver_work += 1
-                    _, _, minimum, maximum = layout[offset]
-                    count = counts[offset]
                     if (
-                        count > maximum
-                        or count + suffix_resources[offset] + future_capacity[offset] < minimum
+                        counts[offset] > layout_max[offset]
+                        or counts[offset] + suffix_resources[offset] + future_capacity[offset]
+                        < layout_min[offset]
                     ):
                         return False
                 return True
@@ -572,7 +574,7 @@ class TableAssigner:
                     capacity = option_caps[option_index]
                     high = remaining_rows
                     for offset in increments[option_index]:
-                        high = min(high, layout[offset][3] - counts[offset])
+                        high = min(high, layout_max[offset] - counts[offset])
                     later_resources = {
                         offset: suffix_resources[offset] - capacity
                         for offset in increments[option_index]
@@ -581,7 +583,7 @@ class TableAssigner:
                     for offset in increments[option_index]:
                         low = max(
                             low,
-                            layout[offset][2]
+                            layout_min[offset]
                             - counts[offset]
                             - later_resources[offset]
                             - future_capacity[offset],
@@ -640,7 +642,7 @@ class TableAssigner:
                 self.work.global_solver_work += amount * len(offsets)
                 for offset in offsets:
                     updated[offset] += amount
-                    if updated[offset] > layout[offset][3]:
+                    if updated[offset] > layout_max[offset]:
                         return None
             return tuple(updated)
 
@@ -683,9 +685,10 @@ class TableAssigner:
             updated = apply_allocation(base_counts, increments, allocation)
             if updated is None:
                 continue
+            future = future_possible[depth + 1]
             if any(
-                updated[offset] + future_possible[depth + 1][offset] < minimum
-                for offset, (_, _, minimum, _) in enumerate(layout)
+                updated[offset] + future[offset] < layout_min[offset]
+                for offset in range(len(layout))
             ):
                 continue
             chosen[depth] = allocation
