@@ -99,6 +99,7 @@ class _CompiledTable:
     columns: dict[str, _CompiledColumn]
     order: list[str]
     rules: list[Rule]
+    rule_targeted_columns: frozenset[str]
 
 
 @dataclass
@@ -297,13 +298,16 @@ def _compile_tables(
 
         bounds_by_column: dict[str, list[Bound]] = {}
         derivations: dict[str, Derivation] = {}
+        rule_targeted_columns: set[str] = set()
         for rule in rules:
             bound = as_bound(rule)
             if bound is not None:
                 bounds_by_column.setdefault(bound.column, []).append(bound)
+                rule_targeted_columns.add(bound.column)
             derivation = as_derivation(rule)
             if derivation is not None:
                 derivations[derivation.column] = derivation
+                rule_targeted_columns.add(derivation.column)
 
         columns_by_name = {column.name: column for column in table.columns}
         compiled_columns: dict[str, _CompiledColumn] = {}
@@ -332,7 +336,12 @@ def _compile_tables(
                 derivation=derivations.get(column.name),
             )
         compiled[table.name] = _CompiledTable(
-            spec=table, plan=plan, columns=compiled_columns, order=order, rules=rules
+            spec=table,
+            plan=plan,
+            columns=compiled_columns,
+            order=order,
+            rules=rules,
+            rule_targeted_columns=frozenset(rule_targeted_columns),
         )
     return compiled
 
@@ -773,7 +782,8 @@ def _generate_row(
             refs=config.refs,
             resolve_parent=mapping_resolver(parents),
         )
-        states[column_name] = rng.getstate()
+        if column_name in compiled.rule_targeted_columns:
+            states[column_name] = rng.getstate()
         value = _generate_value(item, ctx)
         row[column_name] = value
     _ensure_compound_unique(compiled, row, parents, states, rng, config)
@@ -929,7 +939,8 @@ def _ensure_compound_unique(
             resolve_parent=mapping_resolver(parents),
         )
         for _ in range(50):
-            states[candidate_name] = rng.getstate()
+            if candidate_name in compiled.rule_targeted_columns:
+                states[candidate_name] = rng.getstate()
             row[candidate_name] = _generate_value(item, ctx)
             values = tuple(_marker(row.get(column)) for column in group)
             if values not in seen:
