@@ -1163,7 +1163,9 @@ def _fill_missing_foreign_keys(
         parent_rows = dataset.tables[_CURRENT_TABLE_INDEX[fk.ref_table].name]
 
         # Cache for parent indices based on the subset of columns we match against
-        parent_indices: dict[tuple[tuple[str, str], ...], dict[tuple[Any, ...], list[dict[str, Any]]]] = {}
+        parent_indices: dict[
+            tuple[tuple[str, str], ...], dict[tuple[Any, ...], list[dict[str, Any]]]
+        ] = {}
 
         for position, row in enumerate(dataset.tables[table_name]):
             relevant_columns = columns or tuple(fk.columns)
