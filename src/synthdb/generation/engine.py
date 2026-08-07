@@ -1161,20 +1161,34 @@ def _fill_missing_foreign_keys(
         if columns and not set(columns).intersection(fk.columns):
             continue
         parent_rows = dataset.tables[_CURRENT_TABLE_INDEX[fk.ref_table].name]
+
+        # Cache for parent indices based on the subset of columns we match against
+        parent_indices = {}
+
         for position, row in enumerate(dataset.tables[table_name]):
             relevant_columns = columns or tuple(fk.columns)
             if all(row.get(column) is not None for column in relevant_columns):
                 continue
-            candidates = [
-                parent
-                for parent in parent_rows
-                if all(
-                    local in columns
-                    or (not columns and row.get(local) is None)
-                    or row.get(local) == parent.get(ref)
-                    for local, ref in zip(fk.columns, fk.ref_columns, strict=True)
-                )
-            ]
+
+            # Determine which local columns we must match against the parent
+            match_cols = []
+            for local, ref in zip(fk.columns, fk.ref_columns, strict=True):
+                if local in columns or (not columns and row.get(local) is None):
+                    pass
+                else:
+                    match_cols.append((local, ref))
+
+            match_cols = tuple(match_cols)
+            if match_cols not in parent_indices:
+                index = {}
+                for parent in parent_rows:
+                    key = tuple(_marker(parent.get(ref)) for _, ref in match_cols)
+                    index.setdefault(key, []).append(parent)
+                parent_indices[match_cols] = index
+
+            key = tuple(_marker(row.get(local)) for local, _ in match_cols)
+            candidates = parent_indices[match_cols].get(key, [])
+
             if not candidates:
                 nullable_columns = set(_nullable_fk_columns(fk))
                 requested_columns = set(columns) if columns else nullable_columns
