@@ -1,0 +1,3 @@
+## 2024-08-08 - [O(N^2) loops for constraint checks]
+**Learning:** During structural foreign key completion, evaluating each parent row linearly via a complex comprehension loop caused significant time sinks (~0.5s on local benchmarks for _fill_missing_foreign_keys). The algorithm evaluates parent matching based on changing conditions (columns requested), causing redundant looping.
+**Action:** Replace `O(N*M)` searches with memoized lookup dictionaries mapping the constraint conditions to matching rows. For dynamic filters, use a multi-key dictionary that considers the required subset of matching conditions for that row, grouping parents upfront when first evaluated.
