@@ -1163,7 +1163,7 @@ def _fill_missing_foreign_keys(
         parent_rows = dataset.tables[_CURRENT_TABLE_INDEX[fk.ref_table].name]
 
         # Cache for parent indices based on the subset of columns we match against
-        parent_indices = {}
+        parent_indices: dict[tuple[tuple[str, str], ...], dict[tuple[Any, ...], list[dict[str, Any]]]] = {}
 
         for position, row in enumerate(dataset.tables[table_name]):
             relevant_columns = columns or tuple(fk.columns)
@@ -1171,23 +1171,23 @@ def _fill_missing_foreign_keys(
                 continue
 
             # Determine which local columns we must match against the parent
-            match_cols = []
+            match_cols_list: list[tuple[str, str]] = []
             for local, ref in zip(fk.columns, fk.ref_columns, strict=True):
                 if local in columns or (not columns and row.get(local) is None):
                     pass
                 else:
-                    match_cols.append((local, ref))
+                    match_cols_list.append((local, ref))
 
-            match_cols = tuple(match_cols)
-            if match_cols not in parent_indices:
-                index = {}
+            match_cols_tuple = tuple(match_cols_list)
+            if match_cols_tuple not in parent_indices:
+                index: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
                 for parent in parent_rows:
-                    key = tuple(_marker(parent.get(ref)) for _, ref in match_cols)
+                    key = tuple(_marker(parent.get(ref)) for _, ref in match_cols_tuple)
                     index.setdefault(key, []).append(parent)
-                parent_indices[match_cols] = index
+                parent_indices[match_cols_tuple] = index
 
-            key = tuple(_marker(row.get(local)) for local, _ in match_cols)
-            candidates = parent_indices[match_cols].get(key, [])
+            row_key = tuple(_marker(row.get(local)) for local, _ in match_cols_tuple)
+            candidates = parent_indices[match_cols_tuple].get(row_key, [])
 
             if not candidates:
                 nullable_columns = set(_nullable_fk_columns(fk))
