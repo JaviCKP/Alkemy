@@ -466,16 +466,15 @@ class TableAssigner:
             active_set = set(active_keys)
             ordered_options = list(options)
             signature_options.append(ordered_options)
-            signature_increments.append(
-                tuple(
-                    tuple(
-                        offset
-                        for offset, (state, state_group, _, _) in enumerate(layout)
-                        if state.key in active_set and state_group == group
-                    )
-                    for group in ordered_options
-                )
-            )
+
+            incs: list[tuple[int, ...]] = []
+            for group in ordered_options:
+                group_offsets: list[int] = []
+                for offset, (state, state_group, _, _) in enumerate(layout):
+                    if state.key in active_set and state_group == group:
+                        group_offsets.append(offset)
+                incs.append(tuple(group_offsets))
+            signature_increments.append(tuple(incs))
 
         future_possible = [[0] * len(layout) for _ in range(len(signatures) + 1)]
         for signature_index in range(len(signatures) - 1, -1, -1):
@@ -508,9 +507,10 @@ class TableAssigner:
             for offsets in increments:
                 capacity = row_count
                 for offset in offsets:
-                    capacity = min(capacity, layout[offset][3] - base_counts[offset])
+                    limit = layout[offset][3] - base_counts[offset]
+                    capacity = limit if limit < capacity else capacity
                     self.work.global_solver_work += 1
-                option_caps.append(max(0, capacity))
+                option_caps.append(capacity if capacity > 0 else 0)
 
             suffix_rows = [0] * (option_count + 1)
             for option_index in range(option_count - 1, -1, -1):
@@ -537,12 +537,11 @@ class TableAssigner:
                     return False
                 for offset in changed_offsets:
                     self.work.global_solver_work += 1
-                    _, _, minimum, maximum = layout[offset]
+                    l_item = layout[offset]
                     count = counts[offset]
-                    if (
-                        count > maximum
-                        or count + suffix_resources[offset] + future_capacity[offset] < minimum
-                    ):
+                    if count > l_item[3]:
+                        return False
+                    if count + suffix_resources[offset] + future_capacity[offset] < l_item[2]:
                         return False
                 return True
 
@@ -572,20 +571,24 @@ class TableAssigner:
                     capacity = option_caps[option_index]
                     high = remaining_rows
                     for offset in increments[option_index]:
-                        high = min(high, layout[offset][3] - counts[offset])
+                        limit = layout[offset][3] - counts[offset]
+                        high = limit if limit < high else high
                     later_resources = {
                         offset: suffix_resources[offset] - capacity
                         for offset in increments[option_index]
                     }
-                    low = max(0, remaining_rows - suffix_rows[option_index + 1])
+                    low = remaining_rows - suffix_rows[option_index + 1]
+                    if low < 0:
+                        low = 0
                     for offset in increments[option_index]:
-                        low = max(
-                            low,
+                        req = (
                             layout[offset][2]
                             - counts[offset]
                             - later_resources[offset]
-                            - future_capacity[offset],
+                            - future_capacity[offset]
                         )
+                        if req > low:
+                            low = req
                     lower_bounds[option_index] = low
                     next_values[option_index] = high
 
@@ -639,9 +642,10 @@ class TableAssigner:
                     continue
                 self.work.global_solver_work += amount * len(offsets)
                 for offset in offsets:
-                    updated[offset] += amount
-                    if updated[offset] > layout[offset][3]:
+                    val = updated[offset] + amount
+                    if val > layout[offset][3]:
                         return None
+                    updated[offset] = val
             return tuple(updated)
 
         choice_rng = Random(seed_for_table(self.seed, f"{self.table_name}:component-ties"))
@@ -683,11 +687,16 @@ class TableAssigner:
             updated = apply_allocation(base_counts, increments, allocation)
             if updated is None:
                 continue
-            if any(
-                updated[offset] + future_possible[depth + 1][offset] < minimum
-                for offset, (_, _, minimum, _) in enumerate(layout)
-            ):
+
+            valid = True
+            fp = future_possible[depth + 1]
+            for offset, (_, _, minimum, _) in enumerate(layout):
+                if updated[offset] + fp[offset] < minimum:
+                    valid = False
+                    break
+            if not valid:
                 continue
+
             chosen[depth] = allocation
             prefix_counts[depth + 1] = updated
             depth += 1

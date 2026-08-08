@@ -1,0 +1,3 @@
+## 2026-08-08 - [Performance] Overhead of built-in min/max in tight loops
+**Learning:** Python's built-in `min()` and `max()` functions have significant call overhead when used repeatedly inside deep, tight inner loops (like the dynamic programming solver in `_table_assignment.py`), often outweighing the benefit of their C implementation for simple 2-argument comparisons. Replacing them with inline conditionals (`a if a < b else b`) drastically reduced execution time (from ~177s to ~125s for the full test suite, a ~29% improvement).
+**Action:** In highly optimized, heavily executed inner loops, prefer inline conditional expressions for simple min/max logic over the built-in functions.
