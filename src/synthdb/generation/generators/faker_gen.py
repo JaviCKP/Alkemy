@@ -21,6 +21,14 @@ _DEFAULT_LOCALE = "es_ES"
 exista, pasará el locale del usuario vía `params`; por ahora el defecto vive aquí.
 """
 
+_faker_instances: dict[str, Faker] = {}
+
+
+def _get_faker(locale: str) -> Faker:
+    if locale not in _faker_instances:
+        _faker_instances[locale] = Faker(locale)
+    return _faker_instances[locale]
+
 
 class FakerParams(GeneratorParams):
     """Parámetros de `faker`: proveedor, locale y kwargs del proveedor."""
@@ -38,7 +46,7 @@ class FakerGenerator:
     def __init__(self, params: FakerParams) -> None:
         self._provider = params.provider
         self._kwargs = params.kwargs
-        self._faker = Faker(params.locale)
+        self._faker = _get_faker(params.locale)
         if not hasattr(self._faker, params.provider):
             raise ValueError(
                 f"faker: el proveedor '{params.provider}' no existe para el locale "
