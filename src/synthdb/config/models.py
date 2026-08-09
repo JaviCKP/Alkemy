@@ -42,8 +42,8 @@ class LLMConfig(ConfigModel):
 
     Sin efecto en el Hito 2 salvo `min_confidence`, que el fusor usa como umbral
     de las heurísticas. El resto de campos (proveedor, modelo, `base_url`,
-    `allow_data_sampling`) los consume la capa semántica del Hito 3 (T3.x). El
-    valor por defecto de `enabled` se deja en `False` para que el H2 sea
+    límites y `allow_data_sampling`) los consume la capa semántica del Hito 3
+    (T3.x). El valor por defecto de `enabled` se deja en `False` para que el H2 sea
     local-first sin sorpresas; ADR-002 (decisión *Go*) fija que el H3 lo activará
     por defecto al conectar el modelo.
     """
@@ -66,6 +66,24 @@ class LLMConfig(ConfigModel):
             "aviso. Ya operativo en el H2 como umbral de las heurísticas del fusor; "
             "en el H3 se aplica sobre la confianza *efectiva* de ADR-002."
         ),
+    )
+    input_token_budget: int = Field(
+        default=8192,
+        gt=0,
+        le=1_000_000,
+        description="Presupuesto máximo estimado del prompt completo, en tokens.",
+    )
+    max_output_tokens: int = Field(
+        default=4096,
+        gt=0,
+        le=1_000_000,
+        description="Máximo de tokens que puede generar una llamada semántica.",
+    )
+    timeout_seconds: float = Field(
+        default=120.0,
+        gt=0.0,
+        le=3600.0,
+        description="Timeout total de cada llamada síncrona al proveedor, en segundos.",
     )
     allow_data_sampling: bool = Field(
         default=False,

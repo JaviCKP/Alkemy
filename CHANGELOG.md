@@ -8,6 +8,26 @@ primera release (mientras la versión sea 0.x, la API se considera inestable).
 
 ### Added
 
+- H3-R2 (T3.1, T3.2, T3.4 y T3.5) — **proveedores, prompt y chunking**:
+  protocolo síncrono `LLMProvider`, respuestas crudas inmutables con métricas y
+  errores saneados; validación común de `SemanticProposal/1` con un intento
+  inicial y como máximo dos reintentos solo ante JSON/contrato inválido.
+  `OllamaProvider` usa `/api/chat`, `format` con el JSON Schema exacto y métricas
+  nativas; `OpenAICompatProvider` usa `/v1/chat/completions` con
+  `response_format.type=json_schema`, sirve tanto endpoints locales como APIs
+  compatibles y lee la clave únicamente de `SYNTHDB_LLM_API_KEY`. Ambos aplican
+  timeout, límite de salida, extracción estricta de envolturas y errores sin
+  cuerpos, headers ni secretos. El prompt `semantic-prompt/1` describe el
+  catálogo cerrado real, trata nombres/comentarios SQL como datos no confiables
+  y coloca al final un vecindario canónico construido solo desde `SchemaSpec`.
+  El chunking mide el prompt completo con `ceil(bytes_utf8 / 4)`, resume solo
+  padres directos, reduce primero sus detalles opcionales y divide después la
+  tabla por columnas completas. La fusión restaura el orden IR, rechaza objetos
+  inventados/duplicados y vuelve a validar contrato e IR. Se añaden a `llm` los
+  límites `input_token_budget`, `max_output_tokens` y `timeout_seconds` sin
+  cambiar `llm.enabled`; la suite unitaria no abre red. Caché, Anthropic, fusor
+  LLM, CLI y `plan.lock` permanecen fuera de este corte.
+
 - H3-R1 (#51) — **contratos separados y artefacto versionado de plan**:
   `SemanticProposal` modela la salida no confiable con
   `semantic-proposal/1`, `extra="forbid"`, generadores discriminados y
