@@ -35,6 +35,9 @@ def test_ejemplo_de_la_especificacion_carga_completo() -> None:
     assert config.llm.model == "qwen2.5:7b-instruct"
     assert config.llm.min_confidence == 0.7
     assert config.llm.allow_data_sampling is False
+    assert config.llm.input_token_budget == 8192
+    assert config.llm.max_output_tokens == 4096
+    assert config.llm.timeout_seconds == 120.0
 
     assert config.defaults.rows == 100
     assert config.defaults.null_ratio == 0.0
@@ -92,6 +95,9 @@ def test_config_minima_usa_defectos() -> None:
     assert config.dialect == "postgres"
     assert config.llm.enabled is False
     assert config.llm.min_confidence == 0.7
+    assert config.llm.input_token_budget == 8192
+    assert config.llm.max_output_tokens == 4096
+    assert config.llm.timeout_seconds == 120.0
     assert config.defaults.rows == 100
     assert config.output.batch_size == 5000
     assert config.tables == {}
@@ -161,6 +167,21 @@ def test_null_ratio_fuera_de_rango_es_error() -> None:
         load_config_text(text)
 
     assert "defaults.null_ratio" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("input_token_budget", 0),
+        ("max_output_tokens", 0),
+        ("timeout_seconds", 0),
+    ],
+)
+def test_limites_llm_deben_ser_positivos(field: str, value: int) -> None:
+    with pytest.raises(ConfigError) as exc:
+        load_config_text(f"llm:\n  {field}: {value}\n")
+
+    assert f"llm.{field}" in str(exc.value)
 
 
 def test_on_error_invalido_reporta_ruta() -> None:
