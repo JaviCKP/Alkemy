@@ -455,6 +455,9 @@ class TableAssigner:
                     maximum = len(state.groups[group])
                 layout.append((state, group, minimum, maximum))
 
+        layout_mins = [t[2] for t in layout]
+        layout_maxs = [t[3] for t in layout]
+
         signatures = [
             (active_keys, options, rows) for (active_keys, options), rows in signature_rows.items()
         ]
@@ -508,9 +511,13 @@ class TableAssigner:
             for offsets in increments:
                 capacity = row_count
                 for offset in offsets:
-                    capacity = min(capacity, layout[offset][3] - base_counts[offset])
+                    v = layout_maxs[offset] - base_counts[offset]
+                    if v < capacity:
+                        capacity = v
                     self.work.global_solver_work += 1
-                option_caps.append(max(0, capacity))
+                if capacity < 0:
+                    capacity = 0
+                option_caps.append(capacity)
 
             suffix_rows = [0] * (option_count + 1)
             for option_index in range(option_count - 1, -1, -1):
@@ -537,11 +544,11 @@ class TableAssigner:
                     return False
                 for offset in changed_offsets:
                     self.work.global_solver_work += 1
-                    _, _, minimum, maximum = layout[offset]
                     count = counts[offset]
                     if (
-                        count > maximum
-                        or count + suffix_resources[offset] + future_capacity[offset] < minimum
+                        count > layout_maxs[offset]
+                        or count + suffix_resources[offset] + future_capacity[offset]
+                        < layout_mins[offset]
                     ):
                         return False
                 return True
@@ -572,20 +579,22 @@ class TableAssigner:
                     capacity = option_caps[option_index]
                     high = remaining_rows
                     for offset in increments[option_index]:
-                        high = min(high, layout[offset][3] - counts[offset])
-                    later_resources = {
-                        offset: suffix_resources[offset] - capacity
-                        for offset in increments[option_index]
-                    }
-                    low = max(0, remaining_rows - suffix_rows[option_index + 1])
+                        v = layout_maxs[offset] - counts[offset]
+                        if v < high:
+                            high = v
+                    low = remaining_rows - suffix_rows[option_index + 1]
+                    if low < 0:
+                        low = 0
                     for offset in increments[option_index]:
-                        low = max(
-                            low,
-                            layout[offset][2]
+                        v = (
+                            layout_mins[offset]
                             - counts[offset]
-                            - later_resources[offset]
-                            - future_capacity[offset],
+                            - suffix_resources[offset]
+                            + capacity
+                            - future_capacity[offset]
                         )
+                        if v > low:
+                            low = v
                     lower_bounds[option_index] = low
                     next_values[option_index] = high
 
@@ -600,26 +609,30 @@ class TableAssigner:
                         option_index -= 1
                         previous = parts[option_index]
                         remaining_rows += previous
-                        for offset in increments[option_index]:
+                        inc = increments[option_index]
+                        cap = option_caps[option_index]
+                        for offset in inc:
                             counts[offset] -= previous
-                            suffix_resources[offset] += option_caps[option_index]
+                            suffix_resources[offset] += cap
                         parts[option_index] = 0
                     continue
 
                 parts[option_index] = candidate
                 remaining_rows -= candidate
-                for offset in increments[option_index]:
+                inc = increments[option_index]
+                cap = option_caps[option_index]
+                for offset in inc:
                     counts[offset] += candidate
-                    suffix_resources[offset] -= option_caps[option_index]
+                    suffix_resources[offset] -= cap
                 if not prefix_can_complete(
                     option_index + 1,
                     remaining_rows,
                     counts,
-                    increments[option_index],
+                    inc,
                 ):
-                    for offset in increments[option_index]:
+                    for offset in inc:
                         counts[offset] -= candidate
-                        suffix_resources[offset] += option_caps[option_index]
+                        suffix_resources[offset] += cap
                     remaining_rows += candidate
                     parts[option_index] = 0
                     continue
@@ -640,7 +653,7 @@ class TableAssigner:
                 self.work.global_solver_work += amount * len(offsets)
                 for offset in offsets:
                     updated[offset] += amount
-                    if updated[offset] > layout[offset][3]:
+                    if updated[offset] > layout_maxs[offset]:
                         return None
             return tuple(updated)
 
@@ -683,9 +696,10 @@ class TableAssigner:
             updated = apply_allocation(base_counts, increments, allocation)
             if updated is None:
                 continue
+            future = future_possible[depth + 1]
             if any(
-                updated[offset] + future_possible[depth + 1][offset] < minimum
-                for offset, (_, _, minimum, _) in enumerate(layout)
+                updated[offset] + future[offset] < layout_mins[offset]
+                for offset in range(len(layout))
             ):
                 continue
             chosen[depth] = allocation
