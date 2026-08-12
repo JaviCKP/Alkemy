@@ -1,0 +1,3 @@
+## 2026-08-12 - [Python function call overhead in hot loops]
+**Learning:** In highly nested constraint solvers like `_table_assignment.py` (which implements an iterative DP with a generator over signatures), Python function calls like `min()`, `max()`, and generator expressions can add significant overhead compared to inline conditions or pre-calculated limits.
+**Action:** When optimizing hot loops with millions of iterations, cache properties locally (e.g. `layout_maxs = [t[3] for t in layout]`) and inline simple condition checks like `if v < min_val: min_val = v` instead of `min_val = min(min_val, v)`. Avoid unnecessary generator expressions such as those inside `any()` over small collections by using loop unrolling or explicit simple logic.
