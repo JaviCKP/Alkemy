@@ -458,6 +458,29 @@ class TableAssigner:
         signatures = [
             (active_keys, options, rows) for (active_keys, options), rows in signature_rows.items()
         ]
+
+        # Early exit if globally infeasible
+        for state in limited_states:
+            total_active = sum(
+                len(rows) for active_keys, _, rows in signatures if state.key in active_keys
+            )
+            if state.relation.strategy == "unique_subset":
+                max_capacity = sum(len(parents) for parents in state.groups.values())
+                if total_active > max_capacity:
+                    raise self._global_component_error(component, constrained)
+            elif state.relation.strategy == "quota":
+                max_capacity = sum(
+                    len(parents) * int(state.relation.params["max"])
+                    for parents in state.groups.values()
+                )
+                if total_active > max_capacity:
+                    raise self._global_component_error(component, constrained)
+                min_capacity = sum(
+                    len(parents) * int(state.relation.params["min"])
+                    for parents in state.groups.values()
+                )
+                if total_active < min_capacity:
+                    raise self._global_component_error(component, constrained)
         self.work.global_solver_work += sum(len(options) for _, options, _ in signatures)
         self.work.global_solver_states += len(signatures)
         signature_options: list[list[tuple[Any, ...]]] = []
