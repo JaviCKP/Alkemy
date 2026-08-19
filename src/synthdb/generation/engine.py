@@ -1161,20 +1161,44 @@ def _fill_missing_foreign_keys(
         if columns and not set(columns).intersection(fk.columns):
             continue
         parent_rows = dataset.tables[_CURRENT_TABLE_INDEX[fk.ref_table].name]
+
+        shape_indexes: dict[tuple[bool, ...], dict[tuple[Any, ...], list[dict[str, Any]]]] = {}
+
         for position, row in enumerate(dataset.tables[table_name]):
             relevant_columns = columns or tuple(fk.columns)
-            if all(row.get(column) is not None for column in relevant_columns):
+            is_complete = True
+            for col in relevant_columns:
+                if row.get(col) is None:
+                    is_complete = False
+                    break
+            if is_complete:
                 continue
-            candidates = [
-                parent
-                for parent in parent_rows
-                if all(
-                    local in columns
-                    or (not columns and row.get(local) is None)
-                    or row.get(local) == parent.get(ref)
-                    for local, ref in zip(fk.columns, fk.ref_columns, strict=True)
-                )
-            ]
+
+            shape_keys = []
+            pattern_keys = []
+            for local in fk.columns:
+                if local in columns or (not columns and row.get(local) is None):
+                    shape_keys.append(False)
+                else:
+                    shape_keys.append(True)
+                    pattern_keys.append(_marker(row.get(local)))
+
+            shape = tuple(shape_keys)
+            search_key = tuple(pattern_keys)
+
+            if shape not in shape_indexes:
+                index: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+                for parent in parent_rows:
+                    key = tuple(
+                        _marker(parent.get(ref))
+                        for is_match, ref in zip(shape, fk.ref_columns, strict=True)
+                        if is_match
+                    )
+                    index.setdefault(key, []).append(parent)
+                shape_indexes[shape] = index
+
+            candidates = shape_indexes[shape].get(search_key, [])
+
             if not candidates:
                 nullable_columns = set(_nullable_fk_columns(fk))
                 requested_columns = set(columns) if columns else nullable_columns
