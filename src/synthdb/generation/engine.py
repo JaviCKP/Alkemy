@@ -773,7 +773,11 @@ def _generate_row(
             refs=config.refs,
             resolve_parent=mapping_resolver(parents),
         )
-        states[column_name] = rng.getstate()
+        # ⚡ Bolt optimization: rng.getstate() is expensive. We only need the exact state
+        # before generating a column if that column is the target of a derivation or bounds rule
+        # (for deterministic replay during structural validation).
+        if item.derivation is not None or item.bounds:
+            states[column_name] = rng.getstate()
         value = _generate_value(item, ctx)
         row[column_name] = value
     _ensure_compound_unique(compiled, row, parents, states, rng, config)
@@ -929,7 +933,9 @@ def _ensure_compound_unique(
             resolve_parent=mapping_resolver(parents),
         )
         for _ in range(50):
-            states[candidate_name] = rng.getstate()
+            # ⚡ Bolt optimization: only save RNG state if needed for validation replay.
+            if item.derivation is not None or item.bounds:
+                states[candidate_name] = rng.getstate()
             row[candidate_name] = _generate_value(item, ctx)
             values = tuple(_marker(row.get(column)) for column in group)
             if values not in seen:
