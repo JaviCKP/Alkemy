@@ -1,0 +1,3 @@
+## 2024-08-21 - O(N*M) bottlenecks in deferred key resolution
+**Learning:** In `_fill_missing_foreign_keys`, completing missing foreign keys against parent sets was resolving candidates using a list comprehension (`[p for p in parents if ...]`) for *every* child row, leading to an O(N*M) performance cliff when dealing with many deferred rows and large parent tables.
+**Action:** Always pre-compute and cache a hash map lookup (grouping parents by the bound columns required) to achieve O(N+M) complexity when linking rows together. Use `_marker` to make nested values like arrays or dicts hashable.
