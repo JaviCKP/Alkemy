@@ -1161,20 +1161,31 @@ def _fill_missing_foreign_keys(
         if columns and not set(columns).intersection(fk.columns):
             continue
         parent_rows = dataset.tables[_CURRENT_TABLE_INDEX[fk.ref_table].name]
+        parent_groups: dict[tuple[str, ...], dict[tuple[Any, ...], list[dict[str, Any]]]] = {}
         for position, row in enumerate(dataset.tables[table_name]):
             relevant_columns = columns or tuple(fk.columns)
             if all(row.get(column) is not None for column in relevant_columns):
                 continue
-            candidates = [
-                parent
-                for parent in parent_rows
-                if all(
-                    local in columns
-                    or (not columns and row.get(local) is None)
-                    or row.get(local) == parent.get(ref)
-                    for local, ref in zip(fk.columns, fk.ref_columns, strict=True)
-                )
-            ]
+
+            bound_cols = tuple(
+                local
+                for local in fk.columns
+                if not (local in columns or (not columns and row.get(local) is None))
+            )
+            bound_vals = tuple(_marker(row.get(local)) for local in bound_cols)
+
+            if bound_cols not in parent_groups:
+                groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+                for parent in parent_rows:
+                    key = tuple(
+                        _marker(parent.get(ref))
+                        for local, ref in zip(fk.columns, fk.ref_columns, strict=True)
+                        if local in bound_cols
+                    )
+                    groups.setdefault(key, []).append(parent)
+                parent_groups[bound_cols] = groups
+
+            candidates = parent_groups[bound_cols].get(bound_vals, [])
             if not candidates:
                 nullable_columns = set(_nullable_fk_columns(fk))
                 requested_columns = set(columns) if columns else nullable_columns
