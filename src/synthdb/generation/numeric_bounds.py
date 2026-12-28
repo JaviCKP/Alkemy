@@ -26,6 +26,7 @@ deciden cotas y redondeo, no cambian el tipo Python del valor generado.
 from __future__ import annotations
 
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Context, Decimal
+from functools import lru_cache
 from typing import Any
 
 _PRECISION_HEADROOM = 12
@@ -71,6 +72,7 @@ def _integer_digit_count(value: Decimal) -> int:
     return max(value.adjusted() + 1, 1)
 
 
+@lru_cache(maxsize=256)
 def representable_limit(precision: int, scale: int | None) -> Decimal:
     """Mayor magnitud representable en `NUMERIC(precision, scale)`.
 
@@ -96,6 +98,7 @@ def representable_limit(precision: int, scale: int | None) -> Decimal:
     return coefficient.scaleb(-scale_value, context=_local_context(precision))
 
 
+@lru_cache(maxsize=256)
 def scale_step(scale: int | None) -> Decimal:
     """Paso de la escala: ``10**-scale`` (`NUMERIC(_, 2)` ⇒ ``0.01``)."""
     scale_value = effective_scale(scale)

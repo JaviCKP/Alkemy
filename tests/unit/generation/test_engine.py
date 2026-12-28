@@ -968,3 +968,208 @@ def test_updates_stay_coherent_after_referential_quarantine(
         by_table.setdefault(update.table, []).append(update.row_index)
     for indices in by_table.values():
         assert len(indices) == len(set(indices))
+
+
+# --- Streaming RNG, selective state snapshots & bounded metadata eviction ----------
+
+
+def test_rules_with_noise_parent_and_bounds_are_deterministic_and_evict_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = parse_ddl(
+        """
+        CREATE TABLE productos (
+            id SERIAL PRIMARY KEY,
+            precio_base NUMERIC(10, 2) NOT NULL CHECK (precio_base >= 10 AND precio_base <= 500)
+        );
+        CREATE TABLE lineas (
+            id SERIAL PRIMARY KEY,
+            producto_id INT NOT NULL REFERENCES productos(id),
+            cantidad INT NOT NULL CHECK (cantidad >= 1 AND cantidad <= 20),
+            precio_unitario NUMERIC(12, 2) NOT NULL,
+            subtotal NUMERIC(14, 2) NOT NULL,
+            tope NUMERIC(14, 2) NOT NULL
+        );
+        """
+    )
+
+    def make_config(batch_size: int) -> Config:
+        return Config(
+            seed=99,
+            tables={
+                "productos": TableConfig(rows=25),
+                "lineas": TableConfig(
+                    rows=50,
+                    columns={
+                        "precio_unitario": ColumnConfig(
+                            generator="numeric_range", params={"min": 1, "max": 1000}
+                        ),
+                        "subtotal": ColumnConfig(
+                            generator="numeric_range", params={"min": 0, "max": 50000}
+                        ),
+                        "tope": ColumnConfig(
+                            generator="numeric_range", params={"min": 0, "max": 100000}
+                        ),
+                    },
+                    rules=[
+                        "precio_unitario = round(parent(producto_id).precio_base * noise(0.05), 2)",
+                        "subtotal = round(precio_unitario * cantidad, 2)",
+                        "tope >= subtotal",
+                        "subtotal >= 0",
+                    ],
+                ),
+            },
+            output=OutputConfig(batch_size=batch_size),
+        )
+
+    observed_rng_sizes: list[int] = []
+    observed_parent_sizes: list[int] = []
+    observed_state_keys: set[str] = set()
+    original_validate = engine.validate_batch
+
+    def spy_validate(
+        rows: list[dict[str, Any]],
+        table_plan: Any,
+        schema: SchemaSpec,
+        dataset: Dataset,
+    ) -> Any:
+        if table_plan.table == "lineas":
+            rng_map = dataset._rng_states.get("lineas", {})
+            parents_map = dataset._parents.get("lineas", {})
+            observed_rng_sizes.append(len(rng_map))
+            observed_parent_sizes.append(len(parents_map))
+            for states in rng_map.values():
+                observed_state_keys.update(states.keys())
+        return original_validate(rows, table_plan, schema, dataset)
+
+    monkeypatch.setattr(engine, "validate_batch", spy_validate)
+    batched = generate_dataset(spec, make_config(batch_size=10))
+    monkeypatch.setattr(engine, "validate_batch", original_validate)
+    single = generate_dataset(spec, make_config(batch_size=5000))
+
+    assert batched.quarantine == {}
+    assert _digest(batched) == _digest(single)
+    # Only the RNG-using rule target column is snapshotted, never unrelated columns.
+    assert observed_state_keys == {"precio_unitario"}
+    # Metadata is evicted per batch so peak entries stay bounded by batch_size.
+    assert observed_rng_sizes == [10, 10, 10, 10, 10]
+    assert observed_parent_sizes == [10, 10, 10, 10, 10]
+    assert batched._rng_states == {}
+    assert batched._parents == {}
+    assert batched._row_numbers == {}
+
+
+def test_table_without_rules_never_allocates_rng_states_or_parents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = parse_ddl(
+        """
+        CREATE TABLE parent (id SERIAL PRIMARY KEY, code INT NOT NULL);
+        CREATE TABLE child (
+            id SERIAL PRIMARY KEY,
+            parent_id INT NOT NULL REFERENCES parent(id),
+            amount NUMERIC(10, 2) NOT NULL CHECK (amount >= 1 AND amount <= 100)
+        );
+        """
+    )
+    cfg = Config(
+        seed=17,
+        tables={"parent": TableConfig(rows=10), "child": TableConfig(rows=35)},
+        output=OutputConfig(batch_size=10),
+    )
+
+    seen_rng_entries = 0
+    seen_parent_entries = 0
+    original_validate = engine.validate_batch
+
+    def spy_validate(
+        rows: list[dict[str, Any]],
+        table_plan: Any,
+        schema: SchemaSpec,
+        dataset: Dataset,
+    ) -> Any:
+        nonlocal seen_rng_entries, seen_parent_entries
+        seen_rng_entries += sum(len(v) for v in dataset._rng_states.values())
+        seen_parent_entries += sum(len(v) for v in dataset._parents.values())
+        return original_validate(rows, table_plan, schema, dataset)
+
+    monkeypatch.setattr(engine, "validate_batch", spy_validate)
+    dataset = generate_dataset(spec, cfg)
+
+    assert dataset.quarantine == {}
+    assert seen_rng_entries == 0
+    assert seen_parent_entries == 0
+    assert dataset._rng_states == {}
+    assert dataset._parents == {}
+    assert dataset._row_numbers == {}
+
+
+def test_leveled_table_determinism_and_incremental_self_ref_quarantine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = _schema("rrhh_autoref_nullable.sql")
+    small = generate_dataset(
+        spec,
+        Config(
+            seed=31, tables={"empleados": TableConfig(rows=45)}, output=OutputConfig(batch_size=7)
+        ),
+    )
+    large = generate_dataset(
+        spec,
+        Config(
+            seed=31,
+            tables={"empleados": TableConfig(rows=45)},
+            output=OutputConfig(batch_size=5000),
+        ),
+    )
+    assert _digest(small) == _digest(large)
+    assert small.levels == large.levels
+    assert small._rng_states == {}
+    assert small._parents == {}
+    assert small._row_numbers == {}
+    assert small._self_ref_value_cache == {}
+
+    # Quarantining a row in batch 0 must not leak its PK into the incremental
+    # self-FK cache for subsequent batches.
+    monkeypatch.setattr(engine, "complete_batch", _null_field_of_id("manager_id", 1, "nombre"))
+    quarantined = generate_dataset(
+        spec,
+        Config(
+            seed=31,
+            tables={"empleados": TableConfig(rows=30)},
+            output=OutputConfig(batch_size=5, on_error="quarantine"),
+        ),
+    )
+    accepted_ids = {row["id"] for row in quarantined.tables["empleados"]}
+    assert 1 not in accepted_ids
+    assert all(
+        row["manager_id"] is None or row["manager_id"] in accepted_ids
+        for row in quarantined.tables["empleados"]
+    )
+    assert quarantined._self_ref_value_cache == {}
+
+
+def test_deferred_cycle_with_parent_and_noise_rules_evicts_metadata() -> None:
+    spec = _schema("ciclos_deferrable.sql")
+    cfg = Config(
+        seed=13,
+        tables={
+            "pedidos": TableConfig(
+                rows=20,
+                rules=["id >= 1", "parent(factura_id).id >= 1"],
+            ),
+            "facturas": TableConfig(
+                rows=20,
+                rules=["id >= 1", "parent(pedido_id).id >= 1"],
+            ),
+        },
+        output=OutputConfig(batch_size=6),
+    )
+    first = generate_dataset(spec, cfg)
+    second = generate_dataset(spec, cfg)
+
+    assert first.quarantine == {}
+    assert _digest(first) == _digest(second)
+    assert first._rng_states == {}
+    assert first._parents == {}
+    assert first._row_numbers == {}
