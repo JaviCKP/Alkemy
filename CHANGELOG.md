@@ -18,6 +18,10 @@ primera release (mientras la versión sea 0.x, la API se considera inestable).
   FK/UNIQUE por lote y actualiza las autorreferencias de forma incremental;
   `numeric_bounds` cachea `representable_limit` y `scale_step`. La salida sigue
   siendo byte-idéntica para la misma semilla.
+- **CI (`integration`, PostgreSQL 16).** Monta `/var/lib/postgresql/data` en
+  `tmpfs` y reduce `--health-interval` de `10s` a `2s` en
+  `.github/workflows/ci.yml` para evitar I/O de disco efímero y reducir la espera
+  de arranque del contenedor en GitHub Actions.
 
 ### Added
 
