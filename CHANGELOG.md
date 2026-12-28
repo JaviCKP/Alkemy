@@ -6,6 +6,13 @@ primera release (mientras la versión sea 0.x, la API se considera inestable).
 
 ## [Unreleased]
 
+### Changed
+
+- **CI (`integration`, PostgreSQL 16).** Monta `/var/lib/postgresql/data` en
+  `tmpfs` y reduce `--health-interval` de `10s` a `2s` en
+  `.github/workflows/ci.yml` para evitar I/O de disco efímero y reducir la espera
+  de arranque del contenedor en GitHub Actions.
+
 ### Added
 
 - H2 Sesión F (T2.14+T2.15+T2.16+T2.17, #41) — **emisores, CLI de generación y
