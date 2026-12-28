@@ -5,9 +5,10 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from decimal import Decimal
+from random import Random
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from synthdb.generation.context import RowContext, mapping_resolver
+from synthdb.generation.context import ParentResolver, RowContext, mapping_resolver
 from synthdb.generation.numeric_bounds import effective_scale, fits, representable_limit
 from synthdb.generation.seeding import rng_for_row, seed_for_table
 from synthdb.graph.dependency import index_tables
@@ -21,6 +22,13 @@ if TYPE_CHECKING:
 
 ValidationIssue: TypeAlias = tuple[dict[str, Any], tuple[str, ...], str]
 """Rejected row, implicated columns and a readable reason."""
+
+_SelfRefPair: TypeAlias = tuple[set[tuple[Any, ...]], set[tuple[Any, ...]]]
+
+
+def _empty_parent(fk_column: str) -> dict[str, Any] | None:
+    """Resolutor sin padres cuando ninguna regla de la tabla usa ``parent()``."""
+    return None
 
 
 def validate_batch(
@@ -38,7 +46,98 @@ def validate_batch(
     table = next(table for table in spec.tables if table.name == table_plan.table)
     compiled = dataset._compiled.get(table.name)
     unique_sets = dataset._validation_unique.setdefault(table.name, {})
-    self_parent_values = _self_referenced_values(table, rows, dataset, spec)
+    by_name = index_tables(spec)
+    self_parent_values = _self_referenced_values(table, rows, dataset, by_name)
+
+    columns_by_name = {column.name: column for column in table.columns}
+    single_col_checks = [
+        (
+            constraint.columns_involved[0],
+            columns_by_name[constraint.columns_involved[0]],
+            constraint,
+        )
+        for constraint in table.checks
+        if len(constraint.columns_involved) == 1
+    ]
+    raw_unique_groups = ([table.primary_key] if table.primary_key else []) + table.uniques
+    unique_groups = [
+        (
+            tuple(raw_group),
+            list(raw_group) == table.primary_key,
+            unique_sets.setdefault(tuple(raw_group), set()),
+        )
+        for raw_group in raw_unique_groups
+    ]
+    fk_checks: list[
+        tuple[
+            tuple[str, ...],
+            bool,
+            str,
+            tuple[str, ...],
+            set[tuple[Any, ...]] | None,
+            _SelfRefPair | None,
+            bool,
+        ]
+    ] = []
+    for fk in table.foreign_keys:
+        parent = by_name.get(fk.ref_table)
+        ref_columns = tuple(fk.ref_columns)
+        if parent is None:
+            fk_checks.append(
+                (tuple(fk.columns), fk.match_full, fk.ref_table, ref_columns, None, None, True)
+            )
+        elif parent.name == table.name:
+            fk_checks.append(
+                (
+                    tuple(fk.columns),
+                    fk.match_full,
+                    parent.name,
+                    ref_columns,
+                    None,
+                    self_parent_values.get(ref_columns, (set(), set())),
+                    False,
+                )
+            )
+        else:
+            fk_checks.append(
+                (
+                    tuple(fk.columns),
+                    fk.match_full,
+                    parent.name,
+                    ref_columns,
+                    _accepted_ref_values(dataset, parent.name, ref_columns),
+                    None,
+                    False,
+                )
+            )
+
+    compiled_rules = compiled.compiled_rules if compiled is not None else ()
+    has_rules = bool(compiled_rules) or (compiled is not None and bool(compiled.rules))
+    refs = dataset._config.refs if dataset._config else {}
+    first_column = table.columns[0]
+    table_seed = (
+        seed_for_table(dataset._config.seed if dataset._config else 0, table.name)
+        if has_rules and (not compiled_rules or any(cr.uses_rng for cr in compiled_rules))
+        else 0
+    )
+    parents_by_row = (
+        dataset._parents.get(table.name)
+        if (compiled is not None and (compiled.rules_use_parents or not compiled_rules))
+        else None
+    )
+    row_numbers_by_row = (
+        dataset._row_numbers.get(table.name)
+        if (compiled is not None and (compiled.rules_need_row_number or not compiled_rules))
+        else None
+    )
+    rng_states_by_row = (
+        dataset._rng_states.get(table.name)
+        if (compiled is not None and (compiled.rng_state_columns or not compiled_rules))
+        else None
+    )
+    dummy_rng = Random(0)
+    state_rng = Random(0)
+
     ok: list[dict[str, Any]] = []
     bad: list[ValidationIssue] = []
 
@@ -71,59 +170,96 @@ def validate_batch(
                 if reason is not None:
                     issues.append(((column.name,), reason))
 
-        for constraint in table.checks:
-            if len(constraint.columns_involved) == 1:
-                column_name = constraint.columns_involved[0]
-                column = next(c for c in table.columns if c.name == column_name)
-                value = row.get(column_name)
-                if value is not None:
-                    reason = _bounds_error(value, column, constraint)
-                    if reason is not None:
-                        issues.append(((column_name,), reason))
+        for column_name, column, constraint in single_col_checks:
+            value = row.get(column_name)
+            if value is not None:
+                reason = _bounds_error(value, column, constraint)
+                if reason is not None:
+                    issues.append(((column_name,), reason))
 
-        issues.extend(_unique_errors(row, table, unique_sets))
-        issues.extend(_foreign_key_errors(row, table, spec, dataset, self_parent_values))
+        if unique_groups:
+            issues.extend(_unique_errors(row, unique_groups))
+        if fk_checks:
+            issues.extend(_foreign_key_errors(row, fk_checks))
 
-        if compiled is not None:
-            parents = dataset._parents.get(table.name, {}).get(id(row), {})
-            row_number = dataset._row_numbers.get(table.name, {}).get(id(row), 0)
-            for rule in compiled.rules:
-                rng = rng_for_row(
-                    seed_for_table(dataset._config.seed if dataset._config else 0, table.name),
-                    row_number,
-                )
-                derivation = as_derivation(rule)
-                bound = as_bound(rule)
-                target_column = (
-                    derivation.column
-                    if derivation is not None
-                    else bound.column
-                    if bound is not None
-                    else None
-                )
-                if target_column is not None:
-                    state = (
-                        dataset._rng_states.get(table.name, {}).get(id(row), {}).get(target_column)
+        if has_rules and compiled is not None:
+            row_id = id(row)
+            resolve_parent: ParentResolver = (
+                mapping_resolver(parents_by_row.get(row_id, {}))
+                if parents_by_row is not None
+                else _empty_parent
+            )
+            row_states = rng_states_by_row.get(row_id) if rng_states_by_row is not None else None
+            if compiled_rules:
+                for cr in compiled_rules:
+                    if cr.uses_rng:
+                        if (
+                            cr.target_column is not None
+                            and row_states is not None
+                            and (state := row_states.get(cr.target_column)) is not None
+                        ):
+                            state_rng.setstate(state)
+                            rng = state_rng
+                        else:
+                            row_number = (
+                                row_numbers_by_row.get(row_id, 0)
+                                if row_numbers_by_row is not None
+                                else 0
+                            )
+                            rng = rng_for_row(table_seed, row_number)
+                    else:
+                        rng = dummy_rng
+                    ctx = RowContext(
+                        rng=rng,
+                        column=first_column,
+                        table=table.name,
+                        row=row,
+                        refs=refs,
+                        resolve_parent=resolve_parent,
                     )
-                    if state is not None:
-                        rng.setstate(state)
-                ctx = RowContext(
-                    rng=rng,
-                    column=table.columns[0],
-                    table=table.name,
-                    row=row,
-                    refs=dataset._config.refs if dataset._config else {},
-                    resolve_parent=mapping_resolver(parents),
+                    try:
+                        valid = check(cr.rule, ctx)
+                    except RuleEvalError as exc:
+                        issues.append((cr.columns, f"regla {cr.rule.text!r}: {exc}"))
+                    else:
+                        if not valid:
+                            issues.append((cr.columns, f"regla incumplida: {cr.rule.text}"))
+            else:
+                row_number = (
+                    row_numbers_by_row.get(row_id, 0) if row_numbers_by_row is not None else 0
                 )
-                try:
-                    valid = check(rule, ctx)
-                except RuleEvalError as exc:
-                    issues.append((_rule_columns(rule, table), f"regla {rule.text!r}: {exc}"))
-                else:
-                    if not valid:
-                        issues.append(
-                            (_rule_columns(rule, table), f"regla incumplida: {rule.text}")
-                        )
+                for rule in compiled.rules:
+                    rng = rng_for_row(table_seed, row_number)
+                    derivation = as_derivation(rule)
+                    bound = as_bound(rule)
+                    target_column = (
+                        derivation.column
+                        if derivation is not None
+                        else bound.column
+                        if bound is not None
+                        else None
+                    )
+                    if target_column is not None and row_states is not None:
+                        state = row_states.get(target_column)
+                        if state is not None:
+                            rng.setstate(state)
+                    ctx = RowContext(
+                        rng=rng,
+                        column=first_column,
+                        table=table.name,
+                        row=row,
+                        refs=refs,
+                        resolve_parent=resolve_parent,
+                    )
+                    try:
+                        valid = check(rule, ctx)
+                    except RuleEvalError as exc:
+                        issues.append((_rule_columns(rule, table), f"regla {rule.text!r}: {exc}"))
+                    else:
+                        if not valid:
+                            issues.append(
+                                (_rule_columns(rule, table), f"regla incumplida: {rule.text}")
+                            )
 
         if issues:
             columns = tuple(dict.fromkeys(column for group, _ in issues for column in group))
@@ -131,7 +267,8 @@ def validate_batch(
             bad.append((row, columns, reason))
         else:
             ok.append(row)
-            _remember_unique(row, table, unique_sets)
+            if unique_groups:
+                _remember_unique(row, unique_groups)
     return ok, bad
 
 
@@ -235,33 +372,27 @@ def _bounds_error(value: Any, column: ColumnSpec, constraint: CheckSpec) -> str 
 
 def _unique_errors(
     row: dict[str, Any],
-    table: TableSpec,
-    unique_sets: dict[tuple[str, ...], set[tuple[Any, ...]]],
+    unique_groups: list[tuple[tuple[str, ...], bool, set[tuple[Any, ...]]]],
 ) -> list[tuple[tuple[str, ...], str]]:
     errors: list[tuple[tuple[str, ...], str]] = []
-    groups = ([table.primary_key] if table.primary_key else []) + table.uniques
-    for raw_group in groups:
-        group = tuple(raw_group)
+    for group, is_pk, seen in unique_groups:
         key = tuple(_hashable(row.get(column)) for column in group)
-        if any(value is None for value in key) and list(raw_group) != table.primary_key:
+        if not is_pk and any(value is None for value in key):
             continue
-        if key in unique_sets.setdefault(group, set()):
+        if key in seen:
             errors.append((group, f"valor duplicado para UNIQUE/PRIMARY KEY {group}: {key!r}"))
     return errors
 
 
 def _remember_unique(
     row: dict[str, Any],
-    table: TableSpec,
-    unique_sets: dict[tuple[str, ...], set[tuple[Any, ...]]],
+    unique_groups: list[tuple[tuple[str, ...], bool, set[tuple[Any, ...]]]],
 ) -> None:
-    groups = ([table.primary_key] if table.primary_key else []) + table.uniques
-    for raw_group in groups:
-        group = tuple(raw_group)
+    for group, is_pk, seen in unique_groups:
         key = tuple(_hashable(row.get(column)) for column in group)
-        if any(value is None for value in key) and list(raw_group) != table.primary_key:
+        if not is_pk and any(value is None for value in key):
             continue
-        unique_sets.setdefault(group, set()).add(key)
+        seen.add(key)
 
 
 def _hashable(value: Any) -> Any:
@@ -274,10 +405,17 @@ def _hashable(value: Any) -> Any:
 
 def _foreign_key_errors(
     row: dict[str, Any],
-    table: TableSpec,
-    spec: SchemaSpec,
-    dataset: Dataset,
-    self_parent_values: dict[tuple[str, ...], set[tuple[Any, ...]]],
+    fk_checks: list[
+        tuple[
+            tuple[str, ...],
+            bool,
+            str,
+            tuple[str, ...],
+            set[tuple[Any, ...]] | None,
+            _SelfRefPair | None,
+            bool,
+        ]
+    ],
 ) -> list[tuple[tuple[str, ...], str]]:
     """Comprueba cada FK contra los valores REALES de `fk.ref_columns` del padre.
 
@@ -287,48 +425,57 @@ def _foreign_key_errors(
     referencie una UNIQUE distinta, o una PK compuesta listada en otro orden.
     """
     errors: list[tuple[tuple[str, ...], str]] = []
-    by_name = index_tables(spec)
-    for fk in table.foreign_keys:
-        values = tuple(row.get(column) for column in fk.columns)
+    for (
+        fk_columns,
+        match_full,
+        parent_name,
+        ref_columns,
+        parent_values,
+        self_pair,
+        missing,
+    ) in fk_checks:
+        values = tuple(row.get(column) for column in fk_columns)
         nulls = sum(value is None for value in values)
         if nulls:
-            if fk.match_full and nulls != len(values):
-                errors.append((tuple(fk.columns), "FK MATCH FULL contiene NULL parcial"))
+            if match_full and nulls != len(values):
+                errors.append((fk_columns, "FK MATCH FULL contiene NULL parcial"))
             continue
-        parent = by_name.get(fk.ref_table)
-        if parent is None:
-            errors.append((tuple(fk.columns), f"la tabla padre {fk.ref_table!r} no existe"))
+        if missing:
+            errors.append((fk_columns, f"la tabla padre {parent_name!r} no existe"))
             continue
-        ref_columns = tuple(fk.ref_columns)
-        parent_values = (
-            self_parent_values.get(ref_columns, set())
-            if parent.name == table.name
-            else _accepted_ref_values(dataset, parent.name, ref_columns)
-        )
-        if values not in parent_values:
+        if self_pair is not None:
+            accepted_values, batch_values = self_pair
+            found = values in accepted_values or values in batch_values
+        else:
+            found = parent_values is not None and values in parent_values
+        if not found:
             errors.append(
                 (
-                    tuple(fk.columns),
+                    fk_columns,
                     f"FK {values!r} no existe entre los valores aceptados de "
-                    f"{parent.name}{list(ref_columns)!r}",
+                    f"{parent_name}{list(ref_columns)!r}",
                 )
             )
     return errors
 
 
 def _self_referenced_values(
-    table: TableSpec, rows: list[dict[str, Any]], dataset: Dataset, spec: SchemaSpec
-) -> dict[tuple[str, ...], set[tuple[Any, ...]]]:
+    table: TableSpec,
+    rows: list[dict[str, Any]],
+    dataset: Dataset,
+    by_name: dict[str, TableSpec],
+) -> dict[tuple[str, ...], _SelfRefPair]:
     """Valores de cada `ref_columns` autorreferenciado vistos hasta ahora en `table`.
 
-    Nunca se cachea a largo plazo (a diferencia de `_accepted_ref_values`):
-    una autorreferencia se valida lote a lote dentro de la MISMA tabla
-    (`InsertLeveledPhase`), así que `rows` —el lote que se está validando
-    ahora, todavía sin aceptar— debe sumarse en cada llamada a lo ya aceptado
-    en `dataset.tables[table.name]`.
+    Mantiene de forma incremental el conjunto de filas ya aceptadas en
+    `dataset._self_ref_value_cache` (añadiendo solo el delta desde el último
+    lote en vez de reescanear toda la tabla) y lo combina sin copiarlo con el
+    conjunto del lote actual `rows` —todavía sin aceptar— para que la validación
+    lote a lote de `InsertLeveledPhase` escale en O(N) total.
     """
-    result: dict[tuple[str, ...], set[tuple[Any, ...]]] = {}
-    by_name = index_tables(spec)
+    result: dict[tuple[str, ...], _SelfRefPair] = {}
+    accepted_rows = dataset.tables.get(table.name, [])
+    accepted_count = len(accepted_rows)
     for fk in table.foreign_keys:
         parent = by_name.get(fk.ref_table)
         if parent is None or parent.name != table.name:
@@ -336,12 +483,23 @@ def _self_referenced_values(
         ref_columns = tuple(fk.ref_columns)
         if ref_columns in result:
             continue
-        values = {
-            tuple(existing.get(column) for column in ref_columns)
-            for existing in dataset.tables.get(table.name, [])
-        }
-        values.update(tuple(row.get(column) for column in ref_columns) for row in rows)
-        result[ref_columns] = values
+        cache_key = (table.name, ref_columns)
+        cached = dataset._self_ref_value_cache.get(cache_key)
+        if cached is not None and cached[0] <= accepted_count:
+            prev_count, accepted_values = cached
+            if prev_count < accepted_count:
+                accepted_values.update(
+                    tuple(existing.get(column) for column in ref_columns)
+                    for existing in accepted_rows[prev_count:]
+                )
+                dataset._self_ref_value_cache[cache_key] = (accepted_count, accepted_values)
+        else:
+            accepted_values = {
+                tuple(existing.get(column) for column in ref_columns) for existing in accepted_rows
+            }
+            dataset._self_ref_value_cache[cache_key] = (accepted_count, accepted_values)
+        batch_values = {tuple(row.get(column) for column in ref_columns) for row in rows}
+        result[ref_columns] = (accepted_values, batch_values)
     return result
 
 

@@ -6,6 +6,23 @@ primera release (mientras la versión sea 0.x, la API se considera inestable).
 
 ## [Unreleased]
 
+### Changed
+
+- **Motor de generación y validación estructural (rendimiento y memoria).**
+  `TableAssigner` transmite `rng_for_row` fila a fila en vez de materializar
+  `total` instancias de `Random` y sus tuplas `getstate()` por adelantado;
+  `engine.py` solo captura `rng.getstate()` y referencias `parents` para las
+  tablas/columnas cuyas reglas o generadores `derived` lo requieren y libera
+  `_rng_states`, `_parents` y `_row_numbers` tras validar cada lote;
+  `validate_batch` precalcula las reglas compiladas y las comprobaciones de
+  FK/UNIQUE por lote y actualiza las autorreferencias de forma incremental;
+  `numeric_bounds` cachea `representable_limit` y `scale_step`. La salida sigue
+  siendo byte-idéntica para la misma semilla.
+- **CI (`integration`, PostgreSQL 16).** Monta `/var/lib/postgresql/data` en
+  `tmpfs` y reduce `--health-interval` de `10s` a `2s` en
+  `.github/workflows/ci.yml` para evitar I/O de disco efímero y reducir la espera
+  de arranque del contenedor en GitHub Actions.
+
 ### Added
 
 - H2 Sesión F (T2.14+T2.15+T2.16+T2.17, #41) — **emisores, CLI de generación y
