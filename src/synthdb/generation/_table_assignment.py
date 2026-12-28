@@ -23,11 +23,10 @@ from synthdb.generation.fk import (
     ZipfSelector,
     build_quota_assignment,
 )
-from synthdb.generation.seeding import seed_for_table
+from synthdb.generation.seeding import rng_for_row, seed_for_table
 from synthdb.ir.schema import RelationshipSpec
 
 FkKey = tuple[str, ...]
-RandomState = tuple[Any, ...]
 ErrorFactory = Callable[[str], BaseException]
 
 
@@ -111,7 +110,7 @@ class TableAssigner:
         table_kind: str,
         relations: list[AssignmentRelation],
         total: int,
-        row_rngs: list[Random],
+        table_seed: int,
         seed: int,
         deferred_relation: FkKey = (),
         error_factory: ErrorFactory,
@@ -123,7 +122,7 @@ class TableAssigner:
         self.table_kind = table_kind
         self.relations = relations
         self.total = total
-        self.row_rngs = row_rngs
+        self.table_seed = table_seed
         self.seed = seed
         self.deferred_relation = deferred_relation
         self._error = error_factory
@@ -143,31 +142,59 @@ class TableAssigner:
             for relation in relations
         }
         self.components = self._build_components()
-        self.local_values_by_row: list[dict[str, Any]] = [{} for _ in range(total)]
+        self.local_values_by_row: dict[int, dict[str, Any]] = {}
         self._prepared = False
-        self._row_assignments: list[dict[FkKey, int | None]] | None = None
+        self._table_prepared = False
+        self._null_mask_draws = 0
+        self._fixed_assignments: list[dict[FkKey, int | None]] | None = None
+        self._bridge_assignments: list[dict[FkKey, int | None]] | None = None
 
-    def assign_all(self) -> tuple[list[dict[FkKey, int | None]], list[RandomState]]:
-        """Prepara y devuelve una asignación completa, estable por fila."""
-        if self._row_assignments is not None:
-            return self._row_assignments, [rng.getstate() for rng in self.row_rngs]
+    def prepare_table(self) -> None:
+        """Prepara el asignador y precomputa asignaciones globales si hacen falta.
 
+        Solo materializa asignaciones por tabla completa para puentes y
+        restricciones UNIQUE compuestas; el resto se resuelve fila a fila
+        durante el bucle por lotes sin retener todos los RNG en memoria.
+        """
+        if self._table_prepared:
+            return
         self._prepare(validate_only=False)
         if self.compound_unique_constraints:
-            assignments = self._assign_compound_unique_constraints()
+            self._fixed_assignments = self._assign_compound_unique_constraints()
         elif self.table_kind == "bridge" and len(self.relations) >= 2:
-            assignments = self._assign_bridge()
-        else:
-            assignments = [{} for _ in range(self.total)]
-            for row_index, rng in enumerate(self.row_rngs):
-                assignments[row_index] = self.assign_row(row_index, rng)
-        if self.compound_unique_constraints:
-            for row_index, rng in enumerate(self.row_rngs):
-                assignments[row_index].update(
-                    self._assign_row_with_fixed(row_index, rng, assignments[row_index])
-                )
-        self._row_assignments = assignments
-        return assignments, [rng.getstate() for rng in self.row_rngs]
+            self._bridge_assignments = self._assign_bridge()
+        self._table_prepared = True
+
+    def row_rng(self, row_index: int) -> Random:
+        """Devuelve el RNG de ``row_index`` avanzado tras las máscaras de NULL.
+
+        Preserva la misma secuencia de tiradas que construir todos los ``Random``
+        por adelantado y pasar ``_prepare_null_masks``, pero en O(1) de memoria y
+        sin ``getstate``/``setstate``.
+        """
+        rng = rng_for_row(self.table_seed, row_index)
+        for _ in range(self._null_mask_draws):
+            rng.random()
+        return rng
+
+    def assign_prepared_row(self, row_index: int, rng: Random) -> dict[FkKey, int | None]:
+        """Devuelve las asignaciones FK de ``row_index`` usando el estado preparado."""
+        if not self._table_prepared:
+            self.prepare_table()
+        if self._fixed_assignments is not None:
+            fixed = self._fixed_assignments[row_index]
+            self._fixed_assignments[row_index] = {}
+            fixed.update(self._assign_row_with_fixed(row_index, rng, fixed))
+            return fixed
+        if self._bridge_assignments is not None:
+            pair = self._bridge_assignments[row_index]
+            self._bridge_assignments[row_index] = {}
+            return pair
+        return self.assign_row(row_index, rng)
+
+    def pop_local_values(self, row_index: int) -> dict[str, Any] | None:
+        """Devuelve y libera los valores locales fijados para ``row_index``."""
+        return self.local_values_by_row.pop(row_index, None)
 
     def prepare_for_rows(self) -> None:
         """Prepara estados para una tabla cuya fila recibe valores iniciales."""
@@ -255,6 +282,7 @@ class TableAssigner:
 
     def _prepare_null_masks(self) -> None:
         """Decide NULL por relación, sin compartir tiradas entre FKs."""
+        draw_states: list[tuple[_RelationState, float]] = []
         for state in self.states.values():
             ratio = float(state.relation.params.get("null_ratio", 0.0))
             if state.relation.unresolved:
@@ -263,9 +291,20 @@ class TableAssigner:
                 # quota historically consumed one row-RNG draw even at
                 # null_ratio=0; preserve that stream so unrelated golden
                 # fixtures remain byte-identical after the refactor.
-                state.null_rows = [rng.random() < ratio for rng in self.row_rngs]
+                draw_states.append((state, ratio))
+                state.null_rows = [False] * self.total
             else:
                 state.null_rows = [False] * self.total
+
+        self._null_mask_draws = len(draw_states)
+        if not any(ratio > 0.0 for _, ratio in draw_states):
+            return
+
+        for row_index in range(self.total):
+            rng = rng_for_row(self.table_seed, row_index)
+            for state, ratio in draw_states:
+                if rng.random() < ratio:
+                    state.null_rows[row_index] = True
 
     def _prepare_component(
         self,
@@ -915,7 +954,7 @@ class TableAssigner:
         fixed_assignments: Mapping[FkKey, int | None],
     ) -> dict[FkKey, int | None]:
         """Completa una fila respetando FKs ya fijadas por una restricción."""
-        initial_values = self.local_values_by_row[row_index]
+        initial_values = self.local_values_by_row.get(row_index, {})
         assignments: dict[FkKey, int | None] = {}
         locked = bool(self.deferred_null_columns) and all(
             initial_values.get(column) is None for column in self.deferred_null_columns
@@ -1082,9 +1121,10 @@ class TableAssigner:
                 continue
             refs = dict(zip(state.relation.fk.columns, state.relation.fk.ref_columns, strict=True))
             parent = state.relation.parent_rows[indices[0]]
+            row_values = self.local_values_by_row.setdefault(row_index, {})
             for local in component.discriminator:
                 if local not in initial_values:
-                    self.local_values_by_row[row_index][local] = parent.get(refs[local])
+                    row_values[local] = parent.get(refs[local])
             return
 
     def _candidate_groups(
@@ -1495,18 +1535,19 @@ class TableAssigner:
         """Expose contracted FK values to other relations in the same row."""
         refs = dict(zip(state.relation.fk.columns, state.relation.fk.ref_columns, strict=True))
         parent = state.relation.parent_rows[parent_index]
+        row_values = self.local_values_by_row.setdefault(row_index, {})
         for local, ref in refs.items():
             value = parent.get(ref)
             if value is None:
                 continue
-            existing = self.local_values_by_row[row_index].get(local)
+            existing = row_values.get(local)
             if existing is not None and existing != value:
                 raise self._error(
                     f"tabla {self.table_name}: las restricciones compuestas fijan "
                     f"valores incompatibles para la columna compartida '{local}' "
                     f"en la fila {row_index}: {existing!r} y {value!r}."
                 )
-            self.local_values_by_row[row_index][local] = value
+            row_values[local] = value
 
     def _assign_bridge(self) -> list[dict[FkKey, int | None]]:
         if len(self.relations) != 2:

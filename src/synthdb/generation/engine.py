@@ -19,7 +19,12 @@ from synthdb.generation._table_assignment import (
     CompoundUniqueConstraint,
     TableAssigner,
 )
-from synthdb.generation.context import RowContext, build_column_order, mapping_resolver
+from synthdb.generation.context import (
+    ParentResolver,
+    RowContext,
+    build_column_order,
+    mapping_resolver,
+)
 from synthdb.generation.generators import Generator, resolve
 from synthdb.generation.keystore import KeyStore
 from synthdb.generation.numeric_bounds import (
@@ -92,6 +97,14 @@ class _CompiledColumn:
     derivation: Derivation | None = None
 
 
+@dataclass(frozen=True)
+class _CompiledRule:
+    rule: Rule
+    target_column: str | None
+    uses_rng: bool
+    columns: tuple[str, ...]
+
+
 @dataclass
 class _CompiledTable:
     spec: TableSpec
@@ -99,6 +112,14 @@ class _CompiledTable:
     columns: dict[str, _CompiledColumn]
     order: list[str]
     rules: list[Rule]
+    compiled_rules: tuple[_CompiledRule, ...] = ()
+    rng_state_columns: frozenset[str] = frozenset()
+    rules_use_parents: bool = False
+    needs_parents: bool = False
+    rules_need_row_number: bool = False
+    ordered_fks: tuple[RelationshipSpec, ...] = ()
+    autoincrement_columns: tuple[str, ...] = ()
+    compound_unique_groups: tuple[tuple[tuple[str, ...], bool, str | None], ...] = ()
 
 
 @dataclass
@@ -131,6 +152,9 @@ class Dataset:
     _key_sets: dict[str, set[tuple[Any, ...]]] = field(default_factory=dict, repr=False)
     _ref_value_sets: dict[tuple[str, tuple[str, ...]], set[tuple[Any, ...]]] = field(
         default_factory=dict, repr=False
+    )
+    _self_ref_value_cache: dict[tuple[str, tuple[str, ...]], tuple[int, set[tuple[Any, ...]]]] = (
+        field(default_factory=dict, repr=False)
     )
     _config: Config | None = field(default=None, repr=False)
 
@@ -224,6 +248,12 @@ def generate_dataset(spec: SchemaSpec, config: Config) -> Dataset:
     )
     _install_run_context(interpreted, dataset)
     store = KeyStore()
+    tables_with_updates = {phase.table for phase in phases if isinstance(phase, UpdatePhase)} | {
+        table_name
+        for phase in phases
+        if isinstance(phase, DeferredPhase)
+        for table_name in phase.tables
+    }
 
     for phase in phases:
         if isinstance(phase, InsertPhase):
@@ -240,21 +270,38 @@ def generate_dataset(spec: SchemaSpec, config: Config) -> Dataset:
                     store,
                     deferred_relation=relation,
                     deferred_null_columns=null_columns,
+                    keep_row_numbers=table_name in tables_with_updates,
                 )
         elif isinstance(phase, InsertLeveledPhase):
-            _generate_leveled_table(compiled[phase.table], phase, config, dataset, store)
+            _generate_leveled_table(
+                compiled[phase.table],
+                phase,
+                config,
+                dataset,
+                store,
+                keep_row_numbers=phase.table in tables_with_updates,
+            )
         elif isinstance(phase, DeferredPhase):
             # Constraints are physically deferred by the future database sink. In
             # memory, generate the tables in stable order and apply unresolved FKs
             # after all keys in the phase exist.
             for table_name in phase.tables:
-                _generate_table(compiled[table_name], config, dataset, store, defer_validation=True)
+                _generate_table(
+                    compiled[table_name],
+                    config,
+                    dataset,
+                    store,
+                    defer_validation=True,
+                    keep_row_numbers=True,
+                )
             for table_name in phase.tables:
                 _fill_missing_foreign_keys(table_name, (), config, dataset, store)
             for table_name in phase.tables:
                 dataset._validation_unique.pop(table_name, None)
                 rows = dataset.tables[table_name]
                 ok, bad = validate_batch(rows, compiled[table_name].plan, interpreted, dataset)
+                dataset._rng_states.pop(table_name, None)
+                dataset._parents.pop(table_name, None)
                 if bad:
                     if config.output.on_error == "abort":
                         _, columns, reason = bad[0]
@@ -267,6 +314,10 @@ def generate_dataset(spec: SchemaSpec, config: Config) -> Dataset:
             _fill_missing_foreign_keys(phase.table, tuple(phase.columns), config, dataset, store)
 
     _enforce_referential_integrity(interpreted, dataset, store)
+    dataset._parents.clear()
+    dataset._row_numbers.clear()
+    dataset._rng_states.clear()
+    dataset._self_ref_value_cache.clear()
     return dataset
 
 
@@ -297,6 +348,8 @@ def _compile_tables(
 
         bounds_by_column: dict[str, list[Bound]] = {}
         derivations: dict[str, Derivation] = {}
+        compiled_rules: list[_CompiledRule] = []
+        rules_use_parents = False
         for rule in rules:
             bound = as_bound(rule)
             if bound is not None:
@@ -304,9 +357,28 @@ def _compile_tables(
             derivation = as_derivation(rule)
             if derivation is not None:
                 derivations[derivation.column] = derivation
+            target_column = (
+                derivation.column
+                if derivation is not None
+                else bound.column
+                if bound is not None
+                else None
+            )
+            uses_rng = _rule_uses_rng(rule.root)
+            if not rules_use_parents and _parent_references(rule.root):
+                rules_use_parents = True
+            compiled_rules.append(
+                _CompiledRule(
+                    rule=rule,
+                    target_column=target_column,
+                    uses_rng=uses_rng,
+                    columns=_compiled_rule_columns(rule, derivation, table),
+                )
+            )
 
         columns_by_name = {column.name: column for column in table.columns}
         compiled_columns: dict[str, _CompiledColumn] = {}
+        has_derived_generator = False
         for column_plan in plan.columns:
             column = columns_by_name[column_plan.column]
             generator: Generator | None = None
@@ -317,6 +389,8 @@ def _compile_tables(
                 and generator_spec.type != "fk"
                 and column.name not in derivations
             ):
+                if generator_spec.type == "derived":
+                    has_derived_generator = True
                 try:
                     generator = resolve(generator_spec.model_copy(update={"unique": False}))
                 except Exception as exc:
@@ -331,8 +405,49 @@ def _compile_tables(
                 bounds=bounds_by_column.get(column.name, []),
                 derivation=derivations.get(column.name),
             )
+        rng_state_columns = frozenset(
+            cr.target_column
+            for cr in compiled_rules
+            if cr.uses_rng and cr.target_column is not None
+        )
+        rules_need_row_number = any(
+            cr.uses_rng and cr.target_column is None for cr in compiled_rules
+        )
+        fk_columns = frozenset(column for fk in table.foreign_keys for column in fk.columns)
+        raw_groups = ([table.primary_key] if table.primary_key else []) + table.uniques
+        compound_unique_groups: list[tuple[tuple[str, ...], bool, str | None]] = []
+        for raw_group in raw_groups:
+            if len(raw_group) < 2:
+                continue
+            candidate_name = next(
+                (
+                    name
+                    for name in reversed(raw_group)
+                    if name not in fk_columns
+                    and compiled_columns[name].spec is not None
+                    and not compiled_columns[name].column.type.autoincrement
+                ),
+                None,
+            )
+            compound_unique_groups.append(
+                (tuple(raw_group), list(raw_group) == table.primary_key, candidate_name)
+            )
         compiled[table.name] = _CompiledTable(
-            spec=table, plan=plan, columns=compiled_columns, order=order, rules=rules
+            spec=table,
+            plan=plan,
+            columns=compiled_columns,
+            order=order,
+            rules=rules,
+            compiled_rules=tuple(compiled_rules),
+            rng_state_columns=rng_state_columns,
+            rules_use_parents=rules_use_parents,
+            needs_parents=rules_use_parents or has_derived_generator,
+            rules_need_row_number=rules_need_row_number,
+            ordered_fks=tuple(_ordered_foreign_keys_for_spec(table, ())),
+            autoincrement_columns=tuple(
+                column.name for column in table.columns if column.type.autoincrement
+            ),
+            compound_unique_groups=tuple(compound_unique_groups),
         )
     return compiled
 
@@ -453,6 +568,32 @@ def _validate_rule_references(rule: Rule, table: TableSpec, spec: SchemaSpec) ->
             )
 
 
+def _empty_parent(fk_column: str) -> dict[str, Any] | None:
+    """Resolutor sin padres para filas cuyas reglas/derivaciones no usan ``parent()``."""
+    return None
+
+
+def _rule_uses_rng(node: Node) -> bool:
+    """``True`` si el AST de la regla llama a alguna función que consume ``ctx.rng``."""
+    if isinstance(node, Call):
+        return node.func == "noise" or any(_rule_uses_rng(arg) for arg in node.args)
+    if isinstance(node, Compare | Arith | BoolOp):
+        return _rule_uses_rng(node.left) or _rule_uses_rng(node.right)
+    if isinstance(node, Not | Neg):
+        return _rule_uses_rng(node.operand)
+    return False
+
+
+def _compiled_rule_columns(
+    rule: Rule, derivation: Derivation | None, table: TableSpec
+) -> tuple[str, ...]:
+    """Columnas implicadas en la regla, precalculadas una vez por tabla."""
+    if derivation is not None:
+        return (derivation.column,)
+    involved = tuple(c.name for c in table.columns if c.name in rule.text)
+    return involved or ("<regla>",)
+
+
 def _parent_references(node: Node) -> list[ParentCol]:
     if isinstance(node, ParentCol):
         return [node]
@@ -504,77 +645,75 @@ def _generate_table(
     deferred_relation: FkKey = (),
     deferred_null_columns: frozenset[str] = frozenset(),
     defer_validation: bool = False,
+    keep_row_numbers: bool = False,
 ) -> None:
     total = _row_count(compiled.spec.name, config)
     unresolved_relations = _quarantined_empty_parent_relations(compiled, config, dataset)
-    assignments, rng_states, assignment_values = _prepare_fk_assignments(
-        compiled,
-        total,
-        config,
-        dataset,
-        deferred_relation=deferred_relation,
-        deferred_null_columns=deferred_null_columns,
-        allow_missing_parents=defer_validation,
-        unresolved_relations=unresolved_relations,
-    )
     table_seed = seed_for_table(config.seed, compiled.spec.name)
-    batch_size = config.output.batch_size
-    for start in range(0, total, batch_size):
-        batch: list[dict[str, Any]] = []
-        for row_number in range(start, min(total, start + batch_size)):
-            rng = rng_for_row(table_seed, row_number)
-            rng.setstate(rng_states[row_number])
-            row, parents, states = _generate_row(
-                compiled,
-                row_number,
-                rng,
-                assignments[row_number],
-                config,
-                initial_row=assignment_values[row_number],
-                null_columns_by_fk=(
-                    {deferred_relation: deferred_null_columns} if deferred_relation else {}
-                ),
-                allow_unresolved=defer_validation,
-                unresolved_fks=unresolved_relations,
-            )
-            batch.append(row)
-            dataset._parents.setdefault(compiled.spec.name, {})[id(row)] = parents
-            dataset._row_numbers.setdefault(compiled.spec.name, {})[id(row)] = row_number
-            dataset._rng_states.setdefault(compiled.spec.name, {})[id(row)] = states
-        complete_batch(batch)
-        _accept_batch(compiled, batch, config, dataset, store, defer_validation=defer_validation)
-
-
-def _prepare_fk_assignments(
-    compiled: _CompiledTable,
-    total: int,
-    config: Config,
-    dataset: Dataset,
-    *,
-    deferred_relation: FkKey,
-    deferred_null_columns: frozenset[str],
-    allow_missing_parents: bool = False,
-    unresolved_relations: frozenset[FkKey] = frozenset(),
-) -> tuple[
-    list[dict[FkKey, int | None]],
-    list[RandomState],
-    list[dict[str, Any]],
-]:
-    table_seed = seed_for_table(config.seed, compiled.spec.name)
-    row_rngs = [rng_for_row(table_seed, index) for index in range(total)]
     assigner = _table_assigner(
         compiled,
         total,
         config,
         dataset,
-        row_rngs,
+        table_seed,
         deferred_relation=deferred_relation,
         deferred_null_columns=deferred_null_columns,
-        allow_missing_parents=allow_missing_parents,
+        allow_missing_parents=defer_validation,
         unresolved_relations=unresolved_relations,
     )
-    assignments, rng_states = assigner.assign_all()
-    return assignments, rng_states, assigner.local_values_by_row
+    assigner.prepare_table()
+    batch_size = config.output.batch_size
+    table_name = compiled.spec.name
+    null_columns_by_fk = {deferred_relation: deferred_null_columns} if deferred_relation else {}
+    parents_map = (
+        dataset._parents.setdefault(table_name, {}) if compiled.rules_use_parents else None
+    )
+    row_numbers_map = (
+        dataset._row_numbers.setdefault(table_name, {})
+        if (keep_row_numbers or compiled.rules_need_row_number)
+        else None
+    )
+    rng_states_map = (
+        dataset._rng_states.setdefault(table_name, {}) if compiled.rng_state_columns else None
+    )
+    for start in range(0, total, batch_size):
+        batch: list[dict[str, Any]] = []
+        for row_number in range(start, min(total, start + batch_size)):
+            rng = assigner.row_rng(row_number)
+            assignments = assigner.assign_prepared_row(row_number, rng)
+            row, parents, states = _generate_row(
+                compiled,
+                row_number,
+                rng,
+                assignments,
+                config,
+                initial_row=assigner.pop_local_values(row_number),
+                null_columns_by_fk=null_columns_by_fk,
+                allow_unresolved=defer_validation,
+                unresolved_fks=unresolved_relations,
+            )
+            batch.append(row)
+            row_id = id(row)
+            if parents_map is not None:
+                parents_map[row_id] = parents
+            if row_numbers_map is not None:
+                row_numbers_map[row_id] = row_number
+            if rng_states_map is not None:
+                rng_states_map[row_id] = states
+        complete_batch(batch)
+        _accept_batch(compiled, batch, config, dataset, store, defer_validation=defer_validation)
+        if not defer_validation:
+            if parents_map is not None:
+                parents_map.clear()
+            if rng_states_map is not None:
+                rng_states_map.clear()
+            if row_numbers_map is not None and not keep_row_numbers:
+                row_numbers_map.clear()
+    if not defer_validation:
+        dataset._parents.pop(table_name, None)
+        dataset._rng_states.pop(table_name, None)
+        if not keep_row_numbers:
+            dataset._row_numbers.pop(table_name, None)
 
 
 def _table_assigner(
@@ -582,7 +721,7 @@ def _table_assigner(
     total: int,
     config: Config,
     dataset: Dataset,
-    row_rngs: list[Random],
+    table_seed: int,
     *,
     deferred_relation: FkKey,
     deferred_null_columns: frozenset[str] = frozenset(),
@@ -596,10 +735,15 @@ def _table_assigner(
         if key == deferred_relation:
             continue
         parent_name = _CURRENT_TABLE_INDEX[fk.ref_table].name
+        parent_rows = (
+            list(dataset.tables[parent_name])
+            if parent_name == compiled.spec.name
+            else dataset.tables[parent_name]
+        )
         relations.append(
             AssignmentRelation(
                 fk=fk,
-                parent_rows=dataset.tables[parent_name],
+                parent_rows=parent_rows,
                 strategy=str(
                     (params := _fk_params(compiled, fk, config)).get("strategy", "uniform")
                 ),
@@ -615,7 +759,7 @@ def _table_assigner(
         table_kind=compiled.spec.kind,
         relations=relations,
         total=total,
-        row_rngs=row_rngs,
+        table_seed=table_seed,
         seed=config.seed,
         deferred_relation=deferred_relation,
         deferred_null_columns=deferred_null_columns,
@@ -674,13 +818,11 @@ def _compound_unique_constraints(
     return tuple(contracts)
 
 
-def _ordered_foreign_keys(
-    compiled: _CompiledTable, deferred_relation: FkKey
+def _ordered_foreign_keys_for_spec(
+    spec: TableSpec, deferred_relation: FkKey
 ) -> list[RelationshipSpec]:
     """Ordena FKs compartidas poniendo primero las que no pueden ser NULL."""
-    foreign_keys = [
-        fk for fk in compiled.spec.foreign_keys if tuple(fk.columns) != deferred_relation
-    ]
+    foreign_keys = [fk for fk in spec.foreign_keys if tuple(fk.columns) != deferred_relation]
     has_shared_columns = bool(deferred_relation) or any(
         set(fk.columns).intersection(other.columns)
         for index, fk in enumerate(foreign_keys)
@@ -735,30 +877,36 @@ def _generate_row(
     allow_unresolved: bool = False,
     unresolved_fks: frozenset[FkKey] = frozenset(),
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any] | None], dict[str, RandomState]]:
-    row = dict(initial_row or {})
-    parents = dict(initial_parents or {})
+    row = dict(initial_row) if initial_row else {}
+    track_parents = compiled.needs_parents
+    parents = dict(initial_parents) if (track_parents and initial_parents) else {}
+    rng_state_columns = compiled.rng_state_columns
     states: dict[str, RandomState] = {}
 
     # The database would assign SERIAL values. The in-memory MVP mirrors the
     # deterministic values PostgreSQL would produce so they can enter KeyStore.
-    for column in compiled.spec.columns:
-        if column.type.autoincrement:
-            row.setdefault(column.name, row_number + 1)
+    for column_name in compiled.autoincrement_columns:
+        row.setdefault(column_name, row_number + 1)
 
     dataset = _CURRENT_DATASET
     if dataset is None:
         raise AssertionError("dataset context not installed")
-    _apply_fk_assignments(
-        compiled,
-        assignments,
-        row,
-        parents,
-        dataset,
-        null_columns_by_fk=null_columns_by_fk or {},
-        allow_unresolved=allow_unresolved,
-        unresolved_fks=unresolved_fks,
-    )
+    if compiled.ordered_fks:
+        _apply_fk_assignments(
+            compiled,
+            assignments,
+            row,
+            parents,
+            dataset,
+            null_columns_by_fk=null_columns_by_fk or {},
+            allow_unresolved=allow_unresolved,
+            unresolved_fks=unresolved_fks,
+            track_parents=track_parents,
+        )
 
+    resolve_parent = mapping_resolver(parents) if track_parents else _empty_parent
+    table_name = compiled.spec.name
+    refs = config.refs
     for column_name in compiled.order:
         if column_name in row:
             continue
@@ -768,15 +916,16 @@ def _generate_row(
         ctx = RowContext(
             rng=rng,
             column=item.column,
-            table=compiled.spec.name,
+            table=table_name,
             row=row,
-            refs=config.refs,
-            resolve_parent=mapping_resolver(parents),
+            refs=refs,
+            resolve_parent=resolve_parent,
         )
-        states[column_name] = rng.getstate()
-        value = _generate_value(item, ctx)
-        row[column_name] = value
-    _ensure_compound_unique(compiled, row, parents, states, rng, config)
+        if column_name in rng_state_columns:
+            states[column_name] = rng.getstate()
+        row[column_name] = _generate_value(item, ctx)
+    if compiled.compound_unique_groups:
+        _ensure_compound_unique(compiled, row, resolve_parent, states, rng, config)
     return row, parents, states
 
 
@@ -790,9 +939,10 @@ def _apply_fk_assignments(
     null_columns_by_fk: dict[FkKey, frozenset[str]],
     allow_unresolved: bool,
     unresolved_fks: frozenset[FkKey],
+    track_parents: bool = True,
 ) -> None:
     """Escribe FKs sin sobrescribir silenciosamente valores locales compartidos."""
-    for fk in _ordered_foreign_keys(compiled, ()):
+    for fk in compiled.ordered_fks:
         key = tuple(fk.columns)
         parent_index = assignments.get(key)
         if parent_index is None:
@@ -814,7 +964,8 @@ def _apply_fk_assignments(
             for local_column in null_columns:
                 if row.get(local_column) is None:
                     row[local_column] = None
-                    parents[local_column] = None
+                    if track_parents:
+                        parents[local_column] = None
             continue
         parent_table = _CURRENT_TABLE_INDEX[fk.ref_table].name
         parent_row = dataset.tables[parent_table][parent_index]
@@ -830,7 +981,8 @@ def _apply_fk_assignments(
                     )
             else:
                 row[local_column] = value
-            parents[local_column] = parent_row
+            if track_parents:
+                parents[local_column] = parent_row
 
 
 _CURRENT_DATASET: Dataset | None = None
@@ -884,36 +1036,20 @@ def _generate_scalar(item: _CompiledColumn, ctx: RowContext) -> Any:
 def _ensure_compound_unique(
     compiled: _CompiledTable,
     row: dict[str, Any],
-    parents: dict[str, dict[str, Any] | None],
+    resolve_parent: ParentResolver,
     states: dict[str, RandomState],
     rng: Random,
     config: Config,
 ) -> None:
-    groups = (
-        [compiled.spec.primary_key] if compiled.spec.primary_key else []
-    ) + compiled.spec.uniques
-    fk_columns = {column for fk in compiled.spec.foreign_keys for column in fk.columns}
-    for raw_group in groups:
-        if len(raw_group) < 2:
-            continue
-        group = tuple(raw_group)
+    rng_state_columns = compiled.rng_state_columns
+    for group, is_pk, candidate_name in compiled.compound_unique_groups:
         values = tuple(_marker(row.get(column)) for column in group)
-        if any(value is None for value in values) and list(raw_group) != compiled.spec.primary_key:
+        if not is_pk and any(value is None for value in values):
             continue
         seen = _CURRENT_COMPOSITE.setdefault((compiled.spec.name, group), set())
         if values not in seen:
             seen.add(values)
             continue
-        candidate_name = next(
-            (
-                name
-                for name in reversed(raw_group)
-                if name not in fk_columns
-                and compiled.columns[name].spec is not None
-                and not compiled.columns[name].column.type.autoincrement
-            ),
-            None,
-        )
         if candidate_name is None:
             raise GenerationError(
                 f"tabla {compiled.spec.name}: la clave compuesta {group} produjo "
@@ -926,10 +1062,12 @@ def _ensure_compound_unique(
             table=compiled.spec.name,
             row=row,
             refs=config.refs,
-            resolve_parent=mapping_resolver(parents),
+            resolve_parent=resolve_parent,
         )
+        save_state = candidate_name in rng_state_columns
         for _ in range(50):
-            states[candidate_name] = rng.getstate()
+            if save_state:
+                states[candidate_name] = rng.getstate()
             row[candidate_name] = _generate_value(item, ctx)
             values = tuple(_marker(row.get(column)) for column in group)
             if values not in seen:
@@ -1009,6 +1147,8 @@ def _generate_leveled_table(
     config: Config,
     dataset: Dataset,
     store: KeyStore,
+    *,
+    keep_row_numbers: bool = False,
 ) -> None:
     total = _row_count(compiled.spec.name, config)
     hierarchy = next(
@@ -1022,9 +1162,9 @@ def _generate_leveled_table(
     branching = hierarchy.branching if hierarchy is not None else 5
     max_depth = hierarchy.max_depth if hierarchy is not None else max(total, 1)
     levels = _level_numbers(total, branching, max_depth)
-    dataset.levels[compiled.spec.name] = []
-    table_seed = seed_for_table(config.seed, compiled.spec.name)
-    row_rngs = [rng_for_row(table_seed, row_number) for row_number in range(total)]
+    table_name = compiled.spec.name
+    dataset.levels[table_name] = []
+    table_seed = seed_for_table(config.seed, table_name)
     rows: list[dict[str, Any]] = []
     indices_by_level: dict[int, list[int]] = {}
     self_fk = _self_fk(compiled.spec, phase.self_fk_columns, _CURRENT_TABLE_INDEX)
@@ -1035,7 +1175,7 @@ def _generate_leveled_table(
         total,
         config,
         dataset,
-        row_rngs,
+        table_seed,
         deferred_relation=self_fk_key,
         deferred_null_columns=(
             frozenset(_nullable_fk_columns(self_fk))
@@ -1045,17 +1185,30 @@ def _generate_leveled_table(
         unresolved_relations=unresolved_relations,
     )
     assigner.prepare_for_rows()
+    parents_map = (
+        dataset._parents.setdefault(table_name, {}) if compiled.rules_use_parents else None
+    )
+    row_numbers_map = (
+        dataset._row_numbers.setdefault(table_name, {})
+        if (keep_row_numbers or compiled.rules_need_row_number)
+        else None
+    )
+    rng_states_map = (
+        dataset._rng_states.setdefault(table_name, {}) if compiled.rng_state_columns else None
+    )
     for start in range(0, total, config.output.batch_size):
         batch: list[dict[str, Any]] = []
+        batch_row_numbers: dict[int, int] = {}
         for row_number in range(start, min(total, start + config.output.batch_size)):
-            rng = row_rngs[row_number]
+            rng = assigner.row_rng(row_number)
             level = levels[row_number]
             parent: dict[str, Any] | None
             initial_row: dict[str, Any] = {}
-            initial_parents: dict[str, dict[str, Any] | None]
+            initial_parents: dict[str, dict[str, Any] | None] | None = None
             if level == 0:
                 parent = None
-                initial_parents = dict.fromkeys(phase.self_fk_columns, None)
+                if compiled.needs_parents:
+                    initial_parents = dict.fromkeys(phase.self_fk_columns, None)
                 if not phase.roots_point_to_self:
                     for local in _nullable_fk_columns(self_fk):
                         initial_row[local] = None
@@ -1069,10 +1222,13 @@ def _generate_leveled_table(
                 parent = rows[previous[rng.randrange(len(previous))]]
                 for local, ref in zip(self_fk.columns, self_fk.ref_columns, strict=True):
                     initial_row[local] = parent[ref]
-                initial_parents = dict.fromkeys(phase.self_fk_columns, parent)
+                if compiled.needs_parents:
+                    initial_parents = dict.fromkeys(phase.self_fk_columns, parent)
             assignments = assigner.assign_row(row_number, rng, initial_row)
-            for local, value in assigner.local_values_by_row[row_number].items():
-                initial_row.setdefault(local, value)
+            local_values = assigner.pop_local_values(row_number)
+            if local_values:
+                for local, value in local_values.items():
+                    initial_row.setdefault(local, value)
             row, parents, states = _generate_row(
                 compiled,
                 row_number,
@@ -1091,7 +1247,7 @@ def _generate_leveled_table(
                 ):
                     if ref not in row:
                         raise GenerationError(
-                            f"tabla {compiled.spec.name}, autorreferencia "
+                            f"tabla {table_name}, autorreferencia "
                             f"({', '.join(phase.self_fk_columns)}): no se pudo generar "
                             f"la columna referenciada '{ref}' antes de construir la raíz. "
                             "Asigna un generador a la clave primaria y al discriminador."
@@ -1099,28 +1255,44 @@ def _generate_leveled_table(
                     value = row[ref]
                     if local in row and row[local] is not None and row[local] != value:
                         raise GenerationError(
-                            f"tabla {compiled.spec.name}, autorreferencia "
+                            f"tabla {table_name}, autorreferencia "
                             f"({', '.join(phase.self_fk_columns)}): la columna compartida "
                             f"'{local}' ya vale {row[local]!r}, pero la raíz necesita "
                             f"{value!r}. Revisa las FKs que fijan ese valor."
                         )
                     row[local] = value
-                    parents[local] = row
+                    if compiled.needs_parents:
+                        parents[local] = row
             batch.append(row)
             rows.append(row)
             indices_by_level.setdefault(level, []).append(row_number)
-            dataset._parents.setdefault(compiled.spec.name, {})[id(row)] = parents
-            dataset._row_numbers.setdefault(compiled.spec.name, {})[id(row)] = row_number
-            dataset._rng_states.setdefault(compiled.spec.name, {})[id(row)] = states
+            row_id = id(row)
+            batch_row_numbers[row_id] = row_number
+            if parents_map is not None:
+                parents_map[row_id] = parents
+            if row_numbers_map is not None:
+                row_numbers_map[row_id] = row_number
+            if rng_states_map is not None:
+                rng_states_map[row_id] = states
         complete_batch(batch)
-        before = len(dataset.tables[compiled.spec.name])
+        before = len(dataset.tables[table_name])
         _accept_batch(compiled, batch, config, dataset, store)
-        accepted = dataset.tables[compiled.spec.name][before:]
+        accepted = dataset.tables[table_name][before:]
         # Alinea cada nivel con SU fila aceptada por número de fila: si el lote
         # cuarentena una fila intermedia, los niveles no se desplazan.
-        dataset.levels[compiled.spec.name].extend(
-            levels[dataset._row_numbers[compiled.spec.name][id(row)]] for row in accepted
-        )
+        dataset.levels[table_name].extend(levels[batch_row_numbers[id(row)]] for row in accepted)
+        if parents_map is not None:
+            parents_map.clear()
+        if rng_states_map is not None:
+            rng_states_map.clear()
+        if row_numbers_map is not None and not keep_row_numbers:
+            row_numbers_map.clear()
+    dataset._parents.pop(table_name, None)
+    dataset._rng_states.pop(table_name, None)
+    if not keep_row_numbers:
+        dataset._row_numbers.pop(table_name, None)
+    for cache_key in [key for key in dataset._self_ref_value_cache if key[0] == table_name]:
+        dataset._self_ref_value_cache.pop(cache_key, None)
 
 
 def _level_numbers(total: int, branching: int, max_depth: int) -> list[int]:
@@ -1192,7 +1364,8 @@ def _fill_missing_foreign_keys(
                 if not columns or local in columns:
                     row[local] = parent[ref]
                     changed[local] = parent[ref]
-                dataset._parents[table_name][id(row)][local] = parent
+                if compiled.rules_use_parents and table_name in dataset._parents:
+                    dataset._parents[table_name].setdefault(id(row), {})[local] = parent
             if changed:
                 dataset.updates.append(DatasetUpdate(table_name, position, changed))
                 dataset._update_origins.append(row_number)
